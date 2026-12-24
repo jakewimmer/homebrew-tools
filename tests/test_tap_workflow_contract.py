@@ -156,7 +156,8 @@ class SupportingWorkflowContractTests(unittest.TestCase):
         text = read(CI_YML)
         self.assertIn("python3 -m unittest discover -s tests", text)
         self.assertIn("actionlint", text)
-        self.assertIn("tool: actionlint@1.7.12", text)
+        self.assertIn('ACTIONLINT_VERSION: "1.7.12"', text)
+        self.assertIn("sha256sum -c -", text)
 
 
 if __name__ == "__main__":
