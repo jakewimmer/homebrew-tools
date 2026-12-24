@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 import zipfile
 from pathlib import Path
@@ -116,6 +117,17 @@ def exe_info(name: str = WINDOWS_BINARY_NAME, external_attr: int | None = None) 
     return info
 
 
+def patch_local_filename(archive: bytes, name: str | bytes) -> bytes:
+    """Replace only the first member's local-header filename bytes."""
+    local_name_length = int.from_bytes(archive[26:28], "little")
+    encoded_name = name.encode("utf-8") if isinstance(name, str) else name
+    if len(encoded_name) != local_name_length:
+        raise ValueError("replacement local filename must keep the original byte length")
+    patched = bytearray(archive)
+    patched[30 : 30 + local_name_length] = encoded_name
+    return bytes(patched)
+
+
 def patch_central_fields(
     archive: bytes,
     *,
@@ -161,6 +173,31 @@ class TapZipValidationTests(unittest.TestCase):
     def test_dos_directory_attribute_on_root_executable_is_rejected(self):
         self.assert_rejected(
             zip_bytes([(exe_info(external_attr=0x10), self.PAYLOAD)]), "regular file"
+        )
+
+    def test_local_filename_mismatch_is_rejected_with_both_names(self):
+        archive = patch_local_filename(
+            fakes.build_zip_archive_bytes(self.PAYLOAD), "dattobcdr-mcp.exf"
+        )
+        problems = validate_zip_archive(archive)
+        self.assertTrue(
+            any("dattobcdr-mcp.exf" in problem and WINDOWS_BINARY_NAME in problem
+                for problem in problems),
+            problems,
+        )
+
+    def test_undecodable_local_filename_is_rejected(self):
+        archive = patch_local_filename(
+            fakes.build_zip_archive_bytes(self.PAYLOAD),
+            bytes([0xFF]) * len(WINDOWS_BINARY_NAME),
+        )
+        problems = validate_zip_archive(archive)
+        self.assertTrue(
+            any(
+                "not valid UTF-8" in problem and WINDOWS_BINARY_NAME in problem
+                for problem in problems
+            ),
+            problems,
         )
 
     def test_wrong_member_name_is_rejected(self):
@@ -314,6 +351,44 @@ class FormulaUnixOnlyContractTests(unittest.TestCase):
         self.assertEqual(set(manifest), set(expected_asset_names("v0.1.1") - {MANIFEST_NAME}))
 
 
+class LocalFilenameMismatchReleasePathTests(unittest.TestCase):
+    """Reject a bad local ZIP name before attempting formula writes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "tap"
+        formula_path = self.repo / "Formula" / "dattobcdr-mcp.rb"
+        formula_path.parent.mkdir(parents=True)
+        payloads = fakes.release_payloads(tag="v0.1.0")
+        formula_path.write_text(fakes.formula_for(payloads), encoding="utf-8")
+        self.formula_path = formula_path
+        self.original_bytes = formula_path.read_bytes()
+
+    def test_recomputed_release_is_rejected_without_changing_formula(self):
+        payloads = fakes.release_payloads(tag="v0.1.1")
+        payloads[WINDOWS_ARCHIVE_NAME] = patch_local_filename(
+            payloads[WINDOWS_ARCHIVE_NAME], "dattobcdr-mcp.exf"
+        )
+        payloads[MANIFEST_NAME] = fakes.manifest_bytes(payloads)
+        transport = fakes.FakeTransport()
+        fakes.serve_release(transport, payloads, "v0.1.1")
+
+        argv = [
+            "--trigger", "workflow_dispatch", "--tag", "v0.1.1",
+            "--repo-root", str(self.repo),
+        ]
+        with (
+            mock.patch.object(update_formula, "atomic_replace",
+                              side_effect=AssertionError("invalid release reached file write")),
+            mock.patch.object(update_formula, "commit_and_push",
+                              side_effect=AssertionError("invalid release reached git")),
+        ):
+            self.assertEqual(fakes.run_updater(argv, transport), 1)
+
+        self.assertEqual(self.formula_path.read_bytes(), self.original_bytes)
+
+
 class WindowsRejectionUnchangedTests(unittest.TestCase):
     """tap_windows_rejection_unchanged: bad Windows payloads never mutate."""
 
@@ -368,6 +443,25 @@ class WindowsRejectionUnchangedTests(unittest.TestCase):
         fakes.serve_release(self.transport, payloads, "v0.1.1")
         self.assertEqual(self.run_update(), 1)
         self.assertEqual(self.formula_path.read_text(encoding="utf-8"), original)
+
+    def test_local_filename_mismatch_rejects_recomputed_release_unchanged(self):
+        payloads = fakes.release_payloads(tag="v0.1.1")
+        payloads[WINDOWS_ARCHIVE_NAME] = patch_local_filename(
+            payloads[WINDOWS_ARCHIVE_NAME], "dattobcdr-mcp.exf"
+        )
+        payloads[MANIFEST_NAME] = fakes.manifest_bytes(payloads)
+        self.transport = fakes.FakeTransport()
+        fakes.serve_release(self.transport, payloads, "v0.1.1")
+        original_bytes = self.formula_path.read_bytes()
+
+        with mock.patch.object(
+            update_formula,
+            "commit_and_push",
+            side_effect=AssertionError("invalid release reached formula mutation"),
+        ):
+            self.assertEqual(self.run_update(), 1)
+
+        self.assertEqual(self.formula_path.read_bytes(), original_bytes)
 
     def test_valid_v011_release_updates_with_windows_verified(self):
         payloads = fakes.release_payloads(tag="v0.1.1")
