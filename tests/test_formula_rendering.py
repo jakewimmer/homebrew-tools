@@ -42,12 +42,12 @@ class FormulaRenderingTests(unittest.TestCase):
         text = formula_source(bundle(V010))
         self.assertIn("class DattobcdrMcp < Formula", text)
         self.assertIn('version "0.1.0"', text)
-        self.assertIn('license "MIT OR Apache-2.0"', text)
+        self.assertIn('license any_of: ["MIT", "Apache-2.0"]', text)
         self.assertIn('desc "Read-only MCP server for inspecting Datto BCDR appliances"', text)
         self.assertIn('homepage "https://github.com/jakewimmer/dattobcdr-mcp"', text)
         self.assertIn('bin.install "dattobcdr-mcp"', text)
-        self.assertIn('shell_output("#{bin}/dattobcdr-mcp --version")', text)
-        self.assertIn('system "#{bin}/dattobcdr-mcp", "--help"', text)
+        self.assertIn('shell_output("#{binary} --version")', text)
+        self.assertIn('system binary, "--help"', text)
 
     def test_urls_are_immutable_release_downloads(self):
         text = formula_source(bundle(V010))
@@ -59,6 +59,13 @@ class FormulaRenderingTests(unittest.TestCase):
 
     def test_rendering_is_deterministic(self):
         self.assertEqual(formula_source(bundle(V010)), formula_source(bundle(V010)))
+
+    def test_rendering_is_homebrew_style_clean(self):
+        text = formula_source(bundle(V010))
+        # Homebrew style: no extra empty line between a nested block's end and
+        # the enclosing block's end (brew style EmptyLinesAroundBlockBody).
+        self.assertNotIn("    end\n\n  end", text)
+        self.assertNotIn("      end\n\n", text)
 
     def test_changed_digest_changes_rendering(self):
         altered = dict(V010)

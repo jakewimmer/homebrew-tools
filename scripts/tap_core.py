@@ -349,7 +349,7 @@ def _target_block(target: str, condition: str, bundle: ReleaseBundle) -> str:
         f"    {condition}\n"
         f'      url "{base}"\n'
         f'      sha256 "{bundle.digest_for(target)}"\n'
-        f"    end\n"
+        f"    end"
     )
 
 
@@ -371,7 +371,7 @@ def formula_source(bundle: ReleaseBundle) -> str:
         '  desc "Read-only MCP server for inspecting Datto BCDR appliances"',
         f'  homepage "https://github.com/{ENROLLED_SOURCE}"',
         f'  version "{bundle.version}"',
-        '  license "MIT OR Apache-2.0"',
+        '  license any_of: ["MIT", "Apache-2.0"]',
         "",
         "  on_macos do",
         _target_block("aarch64-apple-darwin", "on_arm do", bundle),
@@ -388,8 +388,9 @@ def formula_source(bundle: ReleaseBundle) -> str:
         "  end",
         "",
         "  test do",
-        '    assert_match version.to_s, shell_output("#{bin}/dattobcdr-mcp --version")',
-        '    system "#{bin}/dattobcdr-mcp", "--help"',
+        f'    binary = bin/"{BINARY_NAME}"',
+        '    assert_match version.to_s, shell_output("#{binary} --version")',
+        '    system binary, "--help"',
         "  end",
         "end",
         "",
