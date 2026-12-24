@@ -1,0 +1,92 @@
+name: Update formula
+
+# Receives verified release notifications from the enrolled producer
+# (jakewimmer/dattobcdr-mcp), replays specific tags on demand, and
+# reconciles daily. The dispatch payload is a hint only: every trigger
+# re-fetches and fully re-verifies the authoritative release before any
+# write.
+
+on:
+  repository_dispatch:
+    types:
+      - homebrew-tools-release
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to replay (empty reconciles the latest stable release)"
+        required: false
+        type: string
+  schedule:
+    # Daily reconciliation recovers coalesced or missed dispatch events.
+    - cron: "23 7 * * *"
+
+concurrency:
+  # One shared serialization group for every entry point; queued runs wait
+  # instead of cancelling in-flight work, but GitHub may still drop pending
+  # runs, which is why daily reconciliation exists.
+  group: update-formula
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      committed: ${{ steps.update.outputs.committed }}
+      commit: ${{ steps.update.outputs.commit }}
+      tag: ${{ steps.update.outputs.tag }}
+    steps:
+      # Serialized by the concurrency group above: resolve main now so a
+      # queued replay validates against fresh main, never a stale SHA.
+      - name: Check out fresh main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Verify release and update formula
+        id: update
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          python3 scripts/update_formula.py \
+            --trigger "$TRIGGER_EVENT" \
+            ${INPUT_TAG:+--tag "$INPUT_TAG"}
+
+  verify:
+    needs: update
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            runs-on: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-gnu
+            runs-on: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            runs-on: macos-15
+          - target: x86_64-apple-darwin
+            runs-on: macos-15-intel
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out the produced commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.update.outputs.commit }}
+      - name: Set up Homebrew
+        uses: Homebrew/actions/setup-homebrew@adc387859055a3361ce97cd8b835d79563269a3f # setup-homebrew 2026.12.21.1
+      - name: Verify installed formula binds this tap commit
+        env:
+          EXPECTED_COMMIT: ${{ needs.update.outputs.commit }}
+        run: bash scripts/verify_install.sh
