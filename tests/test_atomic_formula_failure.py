@@ -26,7 +26,7 @@ class AtomicFormulaFailureTests(unittest.TestCase):
         self.formula_path = self.repo / "Formula" / "dattobcdr-mcp.rb"
 
     def failing_release(self) -> tuple[fakes.FakeTransport, list[str]]:
-        new_payloads = fakes.release_payloads(b"\x7fELF-v02")
+        new_payloads = fakes.release_payloads(b"\x7fELF-v02", tag="v0.2.0")
         transport = fakes.FakeTransport()
         fakes.serve_release(transport, new_payloads, "v0.2.0")
         argv = [
@@ -64,7 +64,7 @@ class AtomicFormulaFailureTests(unittest.TestCase):
         self.assertEqual(list((self.repo / "Formula").glob("*.tmp-*")), [])
 
     def test_successful_replacement_swaps_content(self):
-        new_payloads = fakes.release_payloads(b"\x7fELF-v02")
+        new_payloads = fakes.release_payloads(b"\x7fELF-v02", tag="v0.2.0")
         transport = fakes.FakeTransport()
         fakes.serve_release(transport, new_payloads, "v0.2.0")
         argv = [

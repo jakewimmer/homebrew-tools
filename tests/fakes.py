@@ -6,6 +6,7 @@ import gzip
 import io
 import subprocess
 import tarfile
+import zipfile
 from pathlib import Path
 
 import _support  # noqa: F401
@@ -14,12 +15,16 @@ from tap_core import (  # noqa: E402
     ARCHIVE_NAMES,
     MANIFEST_NAME,
     TARGETS,
+    WINDOWS_ARCHIVE_NAME,
+    WINDOWS_BINARY_NAME,
     bundle_from_payloads,
+    expected_asset_names,
     formula_source,
     sha256_hex,
 )
 
 FAKE_BINARY = b"\x7fELF-fake-dattobcdr-mcp-binary"
+FAKE_WINDOWS_BINARY = b"MZ-fake-dattobcdr-mcp-windows-binary"
 
 
 class FakeTransport:
@@ -75,14 +80,38 @@ def build_archive_bytes(payload: bytes) -> bytes:
     return buffer.getvalue()
 
 
+def build_zip_archive_bytes(payload: bytes) -> bytes:
+    """Encode a fixture Windows ZIP the same way the producer packages exes."""
+    info = zipfile.ZipInfo(filename=WINDOWS_BINARY_NAME, date_time=(1980, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 0
+    info.external_attr = (0o100000 | 0o755) << 16 | 0x20
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(info, payload)
+    return buffer.getvalue()
+
+
 def manifest_bytes(payloads: dict[str, bytes]) -> bytes:
-    lines = [f"{sha256_hex(payloads[name])}  {name}" for name in sorted(ARCHIVE_NAMES)]
+    lines = [
+        f"{sha256_hex(payloads[name])}  {name}"
+        for name in sorted(name for name in payloads if name != MANIFEST_NAME)
+    ]
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
-def release_payloads(binary_payload: bytes = FAKE_BINARY) -> dict[str, bytes]:
-    """Build the four verified archives plus a matching manifest."""
+def release_payloads(
+    binary_payload: bytes = FAKE_BINARY,
+    tag: str = "v0.1.0",
+) -> dict[str, bytes]:
+    """Build the verified asset set for a tag's contract.
+
+    v0.1.0 builds the four Unix archives plus a matching manifest; v0.1.1
+    and later also build the Windows ZIP.
+    """
     payloads = {name: build_archive_bytes(binary_payload) for name in ARCHIVE_NAMES}
+    if WINDOWS_ARCHIVE_NAME in expected_asset_names(tag):
+        payloads[WINDOWS_ARCHIVE_NAME] = build_zip_archive_bytes(FAKE_WINDOWS_BINARY)
     payloads[MANIFEST_NAME] = manifest_bytes(payloads)
     return payloads
 

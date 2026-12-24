@@ -13,6 +13,7 @@ import hashlib
 import io
 import re
 import tarfile
+import zipfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
@@ -31,13 +32,34 @@ TARGETS = (
     "x86_64-unknown-linux-gnu",
 )
 ARCHIVE_NAMES = tuple(f"{FORMULA_NAME}-{target}.tar.gz" for target in TARGETS)
-EXPECTED_ASSET_NAMES = frozenset({*ARCHIVE_NAMES, MANIFEST_NAME})
+UNIX_ONLY_ASSET_NAMES = frozenset({*ARCHIVE_NAMES, MANIFEST_NAME})
+
+WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+WINDOWS_BINARY_NAME = "dattobcdr-mcp.exe"
+WINDOWS_ARCHIVE_NAME = f"{FORMULA_NAME}-{WINDOWS_TARGET}.zip"
+FULL_ASSET_NAMES = frozenset({*ARCHIVE_NAMES, WINDOWS_ARCHIVE_NAME, MANIFEST_NAME})
+
+# The asset contract is bound to the release version: v0.1.0 ships exactly
+# the four Unix archives plus the manifest, and v0.1.1 and later add the
+# Windows ZIP. No contract exists before v0.1.0, so older versions fail
+# instead of silently matching either shape. The formula keeps rendering
+# exactly the four Unix targets for every version.
+FIRST_RELEASED_VERSION = (0, 1, 0)
+WINDOWS_INTRODUCED_VERSION = (0, 1, 1)
 
 _TAG_PATTERN = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 _VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 DOWNLOAD_LIMIT_BYTES = 64 * 1024 * 1024
+
+# Upper bound for the decompressed size of a single ZIP member, matching the
+# per-asset download bound; declared and actual member sizes both obey it.
+ZIP_MEMBER_LIMIT_BYTES = 64 * 1024 * 1024
+
+_ZIP_FILE_TYPE_MASK = 0o170000
+_ZIP_REGULAR_FILE_TYPE = 0o100000
+_ZIP_SYMLINK_FILE_TYPE = 0o120000
 
 
 class TapContractError(ValueError):
@@ -70,6 +92,38 @@ def version_key(version: str) -> tuple[int, int, int]:
     if match is None:
         raise TapContractError(f"version {version!r} is not a numeric X.Y.Z version")
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def expected_asset_names(tag: str) -> frozenset[str]:
+    """Return the exact published asset set required for a release tag.
+
+    v0.1.0 must contain exactly the four Unix archives plus SHA256SUMS,
+    and v0.1.1 and later additionally require the Windows ZIP. Versions
+    older than v0.1.0 have no defined contract and raise, so unknown
+    historic tags fail instead of silently matching either shape.
+
+    Raises:
+        TapContractError: when the tag is not canonical or predates the
+            first released contract.
+    """
+    version = version_key(tag_version(tag))
+    if version < FIRST_RELEASED_VERSION:
+        raise TapContractError(
+            f"tag {tag!r} predates the first released contract v0.1.0; "
+            "no asset contract is defined for it"
+        )
+    if version < WINDOWS_INTRODUCED_VERSION:
+        return UNIX_ONLY_ASSET_NAMES
+    return FULL_ASSET_NAMES
+
+
+def expected_archive_names(tag: str) -> tuple[str, ...]:
+    """Return the archive names (without the manifest) required for a tag.
+
+    Raises:
+        TapContractError: via expected_asset_names for unsupported tags.
+    """
+    return tuple(sorted(expected_asset_names(tag) - {MANIFEST_NAME}))
 
 
 def payload_problems(event_type: str, payload: Mapping[str, object]) -> list[str]:
@@ -119,8 +173,16 @@ def release_asset_names(release: Mapping[str, object]) -> list[str]:
     return names
 
 
-def check_asset_name_set(names: Iterable[str]) -> list[str]:
-    """Validate that asset names are exactly the expected release set."""
+def check_asset_name_set(
+    names: Iterable[str], expected: Iterable[str] = UNIX_ONLY_ASSET_NAMES
+) -> list[str]:
+    """Validate that asset names are exactly the expected release set.
+
+    The expected set is spelled out from the tag-derived contract; the
+    default covers only the v0.1.0 four-archive shape, so every caller
+    handling a real release passes expected_asset_names(tag) explicitly.
+    """
+    required = frozenset(expected)
     problems: list[str] = []
     seen: dict[str, int] = {}
     for name in names:
@@ -128,9 +190,9 @@ def check_asset_name_set(names: Iterable[str]) -> list[str]:
     for name, count in sorted(seen.items()):
         if count > 1:
             problems.append(f"duplicate asset name {name!r} appears {count} times")
-    for name in sorted(set(seen) - EXPECTED_ASSET_NAMES):
+    for name in sorted(set(seen) - required):
         problems.append(f"unexpected asset name {name!r}")
-    for name in sorted(EXPECTED_ASSET_NAMES - set(seen)):
+    for name in sorted(required - set(seen)):
         problems.append(f"missing asset {name!r}")
     return problems
 
@@ -151,17 +213,29 @@ def release_problems(release: Mapping[str, object], tag: str) -> list[str]:
     except TapContractError as error:
         problems.append(str(error))
         return problems
-    problems.extend(check_asset_name_set(names))
+    problems.extend(check_asset_name_set(names, expected_asset_names(tag)))
     return problems
 
 
-def parse_checksum_manifest(manifest_text: str) -> dict[str, str]:
+def parse_checksum_manifest(
+    manifest_text: str, expected_archives: Iterable[str] = ARCHIVE_NAMES
+) -> dict[str, str]:
     """Parse a SHA256SUMS manifest into name -> digest.
+
+    Args:
+        manifest_text: text of the manifest; one "<digest>  <name>" per line.
+        expected_archives: the archive names the manifest must cover exactly,
+            spelled out from the tag-derived contract (four for v0.1.0, five
+            for v0.1.1 and later).
+
+    Returns:
+        Mapping from archive name to lowercase digest.
 
     Raises:
         TapContractError: on malformed lines, duplicate entries, malformed
             digests, unexpected names, missing names, or a wrong count.
     """
+    expected = tuple(expected_archives)
     entries: dict[str, str] = {}
     for line_number, raw_line in enumerate(manifest_text.splitlines(), start=1):
         line = raw_line.rstrip("\r")
@@ -183,12 +257,16 @@ def parse_checksum_manifest(manifest_text: str) -> dict[str, str]:
                 f"manifest line {line_number} duplicates entry {name!r}"
             )
         entries[name] = digest
-    unexpected = sorted(set(entries) - set(ARCHIVE_NAMES))
-    missing = sorted(set(ARCHIVE_NAMES) - set(entries))
+    unexpected = sorted(set(entries) - set(expected))
+    missing = sorted(set(expected) - set(entries))
     if unexpected:
         raise TapContractError(f"manifest has unexpected entries: {unexpected}")
     if missing:
         raise TapContractError(f"manifest is missing entries: {missing}")
+    if len(entries) != len(expected):
+        raise TapContractError(
+            f"manifest must contain exactly {len(expected)} entries"
+        )
     return entries
 
 
@@ -294,6 +372,159 @@ def validate_archive(data: bytes) -> list[str]:
     if member.size <= 0:
         problems.append("archive member must not be empty")
     return problems
+
+
+@dataclass(frozen=True)
+class ZipMember:
+    """One member of a release ZIP archive, reduced to contract facts."""
+
+    name: str
+    kind: str  # "file", "dir", "symlink", or "other"
+    size: int
+
+
+def _zip_member_kind(info: zipfile.ZipInfo) -> str:
+    if info.is_dir():
+        return "dir"
+    file_type = (info.external_attr >> 16) & _ZIP_FILE_TYPE_MASK
+    if file_type == _ZIP_SYMLINK_FILE_TYPE:
+        return "symlink"
+    if file_type not in (0, _ZIP_REGULAR_FILE_TYPE):
+        # Anything else encoded in the high bits (device, FIFO, socket) is
+        # not a plain file and must never pass as the packaged binary.
+        return "other"
+    return "file"
+
+
+def inspect_zip_archive(data: bytes) -> list[ZipMember]:
+    """Read ZIP archive bytes and describe members without extracting.
+
+    The updater never extracts or executes downloaded archives; inspection
+    and the bounded read below operate over in-memory bytes only.
+
+    Raises:
+        TapContractError: when the bytes are not a readable ZIP archive.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return [
+                ZipMember(
+                    name=info.filename,
+                    kind=_zip_member_kind(info),
+                    size=info.file_size,
+                )
+                for info in archive.infolist()
+            ]
+    except (zipfile.BadZipFile, OSError, EOFError) as error:
+        raise TapContractError(f"unreadable archive: {error}") from error
+
+
+def _read_zip_member_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
+    """Read one ZIP member in bounded chunks, validating the stored CRC.
+
+    Reading in bounded chunks caps the decompressed size even when the
+    central directory lies about file_size, and reaching a clean stream EOF
+    makes zipfile verify the stored CRC instead of trusting metadata.
+
+    Raises:
+        TapContractError: when the member expands beyond the member size
+            bound.
+        zipfile.BadZipFile: when the member data or CRC is corrupt.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    with archive.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > ZIP_MEMBER_LIMIT_BYTES:
+                raise TapContractError(
+                    f"zip member {info.filename!r} expands beyond the "
+                    f"{ZIP_MEMBER_LIMIT_BYTES}-byte bound"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def validate_zip_archive(data: bytes) -> list[str]:
+    """Validate that a ZIP archive holds exactly one root dattobcdr-mcp.exe.
+
+    The Windows release contract is exactly one member named
+    dattobcdr-mcp.exe at the archive root with nonempty readable bytes.
+    Windows archives carry no Unix executable bit, so external attributes
+    are accepted in any Windows-style form; directories, symlinks, special
+    entries, extra members, encryption, and unsupported compression methods
+    are all rejected. The member is read back in bounded chunks so declared
+    and actual sizes and the stored CRC are validated, not just metadata.
+
+    Args:
+        data: full archive bytes.
+
+    Returns:
+        Problems; empty when the archive satisfies the contract.
+    """
+    problems: list[str] = []
+    try:
+        members = inspect_zip_archive(data)
+    except TapContractError as error:
+        return [str(error)]
+    if len(members) != 1:
+        names = [member.name for member in members]
+        problems.append(
+            f"archive must contain exactly 1 member, found {len(members)}: {names}"
+        )
+        return problems
+    member = members[0]
+    if member.name != WINDOWS_BINARY_NAME:
+        problems.append(
+            f"archive member must be named {WINDOWS_BINARY_NAME!r} at the root, "
+            f"found {member.name!r}"
+        )
+    if member.kind != "file":
+        problems.append(f"archive member must be a regular file, found {member.kind}")
+    if member.size <= 0:
+        problems.append("archive member must not be empty")
+    if member.size > ZIP_MEMBER_LIMIT_BYTES:
+        problems.append(
+            f"archive member declares {member.size} bytes, above the "
+            f"{ZIP_MEMBER_LIMIT_BYTES}-byte bound"
+        )
+    if problems:
+        return problems
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            info = archive.getinfo(member.name)
+            if info.flag_bits & 0x1:
+                problems.append(f"zip member {member.name!r} is encrypted")
+                return problems
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                problems.append(
+                    f"zip member {member.name!r} uses unsupported compression "
+                    f"method {info.compress_type}"
+                )
+                return problems
+            _read_zip_member_bounded(archive, info)
+    except TapContractError as error:
+        problems.append(str(error))
+    except (zipfile.BadZipFile, NotImplementedError, OSError, EOFError) as error:
+        problems.append(f"unreadable archive: {error}")
+    return problems
+
+
+def validate_release_archive(name: str, data: bytes) -> list[str]:
+    """Validate one release archive against its known format contract.
+
+    Dispatch is by the expected archive name, never by an attacker-supplied
+    suffix: the four Unix archives are gzip tars, the Windows archive is a
+    ZIP, and any other name is rejected outright.
+    """
+    if name == WINDOWS_ARCHIVE_NAME:
+        return validate_zip_archive(data)
+    if name in ARCHIVE_NAMES:
+        return validate_archive(data)
+    return [f"unknown release archive name {name!r}"]
 
 
 def archive_download_url(tag: str, archive_name: str) -> str:

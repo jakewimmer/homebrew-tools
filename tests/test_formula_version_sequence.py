@@ -33,7 +33,7 @@ class FormulaVersionSequenceTests(unittest.TestCase):
     def test_newer_version_updates_and_commits(self):
         transport = fakes.FakeTransport()
         fakes.serve_release(transport, self.base_payloads, "v0.1.0")
-        newer = fakes.release_payloads(b"\x7fELF-newer-binary")
+        newer = fakes.release_payloads(b"\x7fELF-newer-binary", tag="v0.2.0")
         fakes.serve_release(transport, newer, "v0.2.0")
         before = self.head()
         code = fakes.run_updater(self.updater_argv("v0.2.0"), transport)

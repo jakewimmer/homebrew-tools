@@ -32,7 +32,6 @@ from pathlib import Path
 
 from github_transport import GitHubApiError, GitHubTransport
 from tap_core import (
-    ARCHIVE_NAMES,
     ENROLLED_SOURCE,
     EVENT_TYPE,
     FORMULA_PATH,
@@ -41,6 +40,8 @@ from tap_core import (
     TapContractError,
     bundle_from_payloads,
     check_asset_name_set,
+    expected_archive_names,
+    expected_asset_names,
     formula_source,
     is_canonical_tag,
     payload_problems,
@@ -49,7 +50,7 @@ from tap_core import (
     release_problems,
     tag_version,
     update_decision,
-    validate_archive,
+    validate_release_archive,
     verify_asset_payloads,
     version_key,
 )
@@ -121,11 +122,15 @@ def fetch_release(transport: GitHubTransport, tag: str) -> dict | None:
 
 
 def download_release_assets(
-    transport: GitHubTransport, release: dict
+    transport: GitHubTransport, release: dict, tag: str
 ) -> dict[str, bytes]:
-    """Download every release asset through bounded API endpoints."""
+    """Download every release asset through bounded API endpoints.
+
+    The asset set must match the tag's contract exactly: four Unix archives
+    plus the manifest for v0.1.0, plus the Windows ZIP for v0.1.1 and later.
+    """
     names = release_asset_names(release)
-    problems = check_asset_name_set(names)
+    problems = check_asset_name_set(names, expected_asset_names(tag))
     if problems:
         raise UpdaterError("release assets rejected: " + "; ".join(problems))
     urls = {asset["name"]: asset["url"] for asset in release.get("assets", [])}
@@ -134,6 +139,10 @@ def download_release_assets(
 
 def fetch_and_verify_bundle(transport: GitHubTransport, tag: str) -> ReleaseBundle:
     """Fetch and fully verify a release; anything unusual fails unchanged.
+
+    Every asset is downloaded and verified, including the Windows ZIP for
+    versions that ship one, but only the four Unix archive digests reach
+    the rendered formula.
 
     Raises:
         UpdaterError: when the release, manifest, checksums, or archive
@@ -145,11 +154,13 @@ def fetch_and_verify_bundle(transport: GitHubTransport, tag: str) -> ReleaseBund
     problems = release_problems(release, tag)
     if problems:
         raise UpdaterError("release rejected: " + "; ".join(problems))
-    payloads = download_release_assets(transport, release)
-    manifest = parse_checksum_manifest(payloads[MANIFEST_NAME].decode("ascii"))
+    payloads = download_release_assets(transport, release, tag)
+    manifest = parse_checksum_manifest(
+        payloads[MANIFEST_NAME].decode("ascii"), expected_archive_names(tag)
+    )
     problems = verify_asset_payloads(manifest, payloads)
-    for archive_name in ARCHIVE_NAMES:
-        problems.extend(validate_archive(payloads[archive_name]))
+    for archive_name in expected_archive_names(tag):
+        problems.extend(validate_release_archive(archive_name, payloads[archive_name]))
     if problems:
         raise UpdaterError("release bytes rejected: " + "; ".join(problems))
     return bundle_from_payloads(tag, payloads)

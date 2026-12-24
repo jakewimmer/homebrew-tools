@@ -147,6 +147,13 @@ class SupportingWorkflowContractTests(unittest.TestCase):
         self.assertIn("github.repository == 'jakewimmer/homebrew-tools'", text)
         self.assertNotIn("actions/checkout", text)
 
+    def test_approval_and_probe_run_on_slim(self):
+        text = read(APPROVE_YML)
+        self.assertIn("runs-on: ubuntu-slim", text)
+        self.assertNotIn("runs-on: ubuntu-latest", text)
+        self.assertIn("if: github.event_name == 'workflow_dispatch'", text)
+        self.assertIn("gh api \"repos/$GITHUB_REPOSITORY\" --jq .full_name", text)
+
     def test_dependabot_tracks_actions_only(self):
         text = read(DEPENDABOT_YML)
         self.assertIn('package-ecosystem: "github-actions"', text)
@@ -158,6 +165,17 @@ class SupportingWorkflowContractTests(unittest.TestCase):
         self.assertIn("actionlint", text)
         self.assertIn('ACTIONLINT_VERSION: "1.7.12"', text)
         self.assertIn("sha256sum -c -", text)
+
+    def test_ci_runs_on_slim_within_the_time_bound(self):
+        text = read(CI_YML)
+        self.assertIn("runs-on: ubuntu-slim", text)
+        self.assertNotIn("runs-on: ubuntu-24.04\n", text)
+        self.assertRegex(text, r"timeout-minutes:\s*(\d+)")
+
+    def test_update_workflow_keeps_full_vms(self):
+        text = read(UPDATE_CASK)
+        self.assertIn("runs-on: ubuntu-24.04", text)
+        self.assertNotIn("runs-on: ubuntu-slim", text)
 
 
 if __name__ == "__main__":
