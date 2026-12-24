@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import tempfile
 import unittest
+import zlib
 import zipfile
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import _support  # noqa: F401
 import fakes  # noqa: E402
 
 import update_formula  # noqa: E402
+import tap_core  # noqa: E402
 from tap_core import (  # noqa: E402
     ARCHIVE_NAMES,
     MANIFEST_NAME,
@@ -114,6 +116,25 @@ def exe_info(name: str = WINDOWS_BINARY_NAME, external_attr: int | None = None) 
     return info
 
 
+def patch_central_fields(
+    archive: bytes,
+    *,
+    crc: int | None = None,
+    compressed_size: int | None = None,
+    uncompressed_size: int | None = None,
+) -> bytes:
+    """Patch selected central-directory values for the first member."""
+    central = archive.find(b"PK\x01\x02")
+    patched = bytearray(archive)
+    if crc is not None:
+        patched[central + 16 : central + 20] = crc.to_bytes(4, "little")
+    if compressed_size is not None:
+        patched[central + 20 : central + 24] = compressed_size.to_bytes(4, "little")
+    if uncompressed_size is not None:
+        patched[central + 24 : central + 28] = uncompressed_size.to_bytes(4, "little")
+    return bytes(patched)
+
+
 class TapZipValidationTests(unittest.TestCase):
     """ZIP rejection cases over in-memory bytes; nothing is ever extracted."""
 
@@ -125,6 +146,22 @@ class TapZipValidationTests(unittest.TestCase):
 
     def test_valid_windows_zip_is_accepted(self):
         self.assertEqual(validate_zip_archive(fakes.build_zip_archive_bytes(self.PAYLOAD)), [])
+
+    def test_dos_archive_bit_only_is_accepted(self):
+        self.assertEqual(
+            validate_zip_archive(zip_bytes([(exe_info(external_attr=0x20), self.PAYLOAD)])),
+            [],
+        )
+
+    def test_unix_regular_file_attributes_are_accepted(self):
+        info = exe_info(external_attr=(0o100000 | 0o755) << 16)
+        info.create_system = 3
+        self.assertEqual(validate_zip_archive(zip_bytes([(info, self.PAYLOAD)])), [])
+
+    def test_dos_directory_attribute_on_root_executable_is_rejected(self):
+        self.assert_rejected(
+            zip_bytes([(exe_info(external_attr=0x10), self.PAYLOAD)]), "regular file"
+        )
 
     def test_wrong_member_name_is_rejected(self):
         self.assert_rejected(
@@ -187,6 +224,41 @@ class TapZipValidationTests(unittest.TestCase):
 
     def test_corrupt_bytes_are_rejected(self):
         self.assert_rejected(fakes.build_zip_archive_bytes(self.PAYLOAD)[:-12], "unreadable")
+
+    def test_central_crc_mismatch_is_rejected(self):
+        archive = patch_central_fields(fakes.build_zip_archive_bytes(self.PAYLOAD), crc=0)
+        self.assert_rejected(archive, "CRC mismatch")
+
+    def test_understated_size_with_matching_prefix_crc_is_rejected(self):
+        prefix_size = len(self.PAYLOAD) - 1
+        archive = patch_central_fields(
+            fakes.build_zip_archive_bytes(self.PAYLOAD),
+            crc=zlib.crc32(self.PAYLOAD[:prefix_size]),
+            uncompressed_size=prefix_size,
+        )
+        self.assert_rejected(archive, "size mismatch")
+
+    def test_overstated_size_under_the_bound_is_rejected(self):
+        archive = patch_central_fields(
+            fakes.build_zip_archive_bytes(self.PAYLOAD),
+            uncompressed_size=len(self.PAYLOAD) + 1,
+        )
+        self.assert_rejected(archive, "size mismatch")
+
+    def test_compressed_span_missing_terminal_block_is_rejected(self):
+        archive = fakes.build_zip_archive_bytes(self.PAYLOAD)
+        with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+            info = bundle.getinfo(WINDOWS_BINARY_NAME)
+        archive = patch_central_fields(archive, compressed_size=info.compress_size - 1)
+        self.assert_rejected(archive, "terminal block")
+
+    def test_bounded_read_refuses_decompression_over_the_cap(self):
+        oversized = b"\0" * (tap_core.ZIP_MEMBER_LIMIT_BYTES + 1)
+        archive = fakes.build_zip_archive_bytes(oversized)
+        with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+            info = bundle.getinfo(WINDOWS_BINARY_NAME)
+        with self.assertRaises(TapContractError):
+            tap_core._read_zip_member_bounded(archive, info)
 
     def test_format_dispatch_by_name(self):
         payload = b"windows-binary"
