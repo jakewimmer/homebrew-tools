@@ -6,33 +6,29 @@
 class DattobcdrMcp < Formula
   desc "Read-only MCP server for inspecting Datto BCDR appliances"
   homepage "https://github.com/jakewimmer/dattobcdr-mcp"
-  version "0.1.0"
-  license "MIT OR Apache-2.0"
+  version "0.1.1"
+  license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do
     on_arm do
-      url "https://github.com/jakewimmer/dattobcdr-mcp/releases/download/v0.1.0/dattobcdr-mcp-aarch64-apple-darwin.tar.gz"
-      sha256 "3f670c3b792f739217275080e289eef7439eb5c87f8afb2c7bb8d093e748b319"
+      url "https://github.com/jakewimmer/dattobcdr-mcp/releases/download/v0.1.1/dattobcdr-mcp-aarch64-apple-darwin.tar.gz"
+      sha256 "cce106e1eacf5b91eb72bcea025a492211d980793dc8286d9898e6287166c74c"
     end
-
     on_intel do
-      url "https://github.com/jakewimmer/dattobcdr-mcp/releases/download/v0.1.0/dattobcdr-mcp-x86_64-apple-darwin.tar.gz"
-      sha256 "70fa897f12798c02f105815b3bb4111391ae2ae985edcc6e79b480cc8781bd7b"
+      url "https://github.com/jakewimmer/dattobcdr-mcp/releases/download/v0.1.1/dattobcdr-mcp-x86_64-apple-darwin.tar.gz"
+      sha256 "1841f2b4717f71b0d76e7675fe28c1a355be4e128f2b61189acfd3e378b7a5e0"
     end
-
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/jakewimmer/dattobcdr-mcp/releases/download/v0.1.0/dattobcdr-mcp-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "48291e5db2e483ac3e745b7a2deef1d5937744fb5ec547ed9ba066e0538e2c8e"
+      url "https://github.com/jakewimmer/dattobcdr-mcp/releases/download/v0.1.1/dattobcdr-mcp-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "200d066c54f60a36186c17430b70b5d17cbd208e0735c473217b3cb3e26583c6"
     end
-
     on_intel do
-      url "https://github.com/jakewimmer/dattobcdr-mcp/releases/download/v0.1.0/dattobcdr-mcp-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "5d8edc601b4bd57a262b1476ef86da71cb7d134394fe8940913f68d55e97f10f"
+      url "https://github.com/jakewimmer/dattobcdr-mcp/releases/download/v0.1.1/dattobcdr-mcp-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "ec9f762beee5d56ac29559eb8e964f57e56f6246c5d544c06cfdaff1bf144022"
     end
-
   end
 
   def install
@@ -40,7 +36,8 @@ class DattobcdrMcp < Formula
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/dattobcdr-mcp --version")
-    system "#{bin}/dattobcdr-mcp", "--help"
+    binary = bin/"dattobcdr-mcp"
+    assert_match version.to_s, shell_output("#{binary} --version")
+    system binary, "--help"
   end
 end
