@@ -10,18 +10,16 @@ Prebuilt binaries are available from `v0.1.0` onward for macOS (`arm64` and `x86
 brew install jakewimmer/tools/dattobcdr-mcp
 ```
 
-### Bootstrap state
-
-Until the first verified stable release of `jakewimmer/dattobcdr-mcp` is published, `Formula/dattobcdr-mcp.rb` does not exist in this repository. During bootstrap, `scripts/verify_install.sh` reports that live installation is not yet available rather than failing. Once `v0.1.0` is published and verified, the updater creates `Formula/dattobcdr-mcp.rb` and installation works as shown above.
+`Formula/dattobcdr-mcp.rb` installs only these four Unix platforms. There is deliberately no Homebrew entry for Windows; Windows users download `dattobcdr-mcp-x86_64-pc-windows-msvc.zip` directly from [GitHub Releases](https://github.com/jakewimmer/dattobcdr-mcp/releases) on `jakewimmer/dattobcdr-mcp` (`v0.1.1` and later).
 
 ## How formula updates work
 
 Updates run through `.github/workflows/update-cask.yml` and `scripts/update_formula.py`:
 
 1. **Release notification.** After `jakewimmer/dattobcdr-mcp` publishes and verifies a release, it sends a `repository_dispatch` event (`homebrew-tools-release`) containing only `repository` and `tag`.
-2. **Authoritative re-verification.** The updater treats the dispatch payload as a hint and fetches the release directly from `jakewimmer/dattobcdr-mcp`. It confirms the release is published and stable (not a draft or prerelease), contains the exact five expected assets (four target `.tar.gz` archives and `SHA256SUMS`), matches every SHA-256 digest in `SHA256SUMS` against the downloaded bytes, and inspects each archive in memory without extracting it to verify it holds one regular executable root file named `dattobcdr-mcp`.
-3. **Monotonic atomic commit.** For the first release or a strictly newer `X.Y.Z` version, the updater renders `Formula/dattobcdr-mcp.rb` deterministically, swaps it in with a temporary file and atomic rename, commits only `Formula/dattobcdr-mcp.rb`, and pushes to `main` without `--force`. Exact replays are no-ops; downgrades, same-version divergence, or a malformed formula are rejected with the existing file left untouched.
-4. **Installation verification matrix.** After the update job finishes, the `verify` job checks out the produced commit on four runner architectures (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `macos-15-intel`) and runs `scripts/verify_install.sh`. With `HOMEBREW_NO_AUTO_UPDATE=1`, it runs `brew install jakewimmer/tools/dattobcdr-mcp`, verifies that Homebrew's tap checkout `HEAD` and formula bytes match the produced commit, and runs `dattobcdr-mcp --version` and `dattobcdr-mcp --help` without Datto credentials.
+2. **Authoritative re-verification.** The updater treats the dispatch payload as a hint and fetches the release directly from `jakewimmer/dattobcdr-mcp`. It confirms the release is published and stable (not a draft or prerelease), contains the exact expected asset set for that version (`v0.1.0`: the four Unix `.tar.gz` archives and `SHA256SUMS`; `v0.1.1` and later: those five assets plus `dattobcdr-mcp-x86_64-pc-windows-msvc.zip`), matches every SHA-256 digest in `SHA256SUMS` against the downloaded bytes, and inspects every archive in memory without extracting it—verifying that each Unix `.tar.gz` holds one regular executable root file named `dattobcdr-mcp` and, for `v0.1.1` and later, that the Windows `.zip` holds one regular root file named `dattobcdr-mcp.exe`.
+3. **Monotonic atomic commit.** Even though the updater verifies the entire release including the Windows ZIP, it renders `Formula/dattobcdr-mcp.rb` with only the four Unix URL/SHA-256 pairs. For a strictly newer `X.Y.Z` version (or initial creation), the updater writes the formula via a temporary file and atomic rename, commits only `Formula/dattobcdr-mcp.rb`, and pushes to `main` without `--force`. Replaying an already-committed release with identical rendered bytes is an idempotent no-op; downgrades, same-version divergence, or a malformed formula are rejected with the existing file left untouched.
+4. **Installation verification matrix.** After the `update` job finishes on `ubuntu-24.04`, the `verify` job checks out the produced commit on four full-VM runner architectures (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `macos-15-intel`) and runs `scripts/verify_install.sh`. With `HOMEBREW_NO_AUTO_UPDATE=1`, it runs `brew install jakewimmer/tools/dattobcdr-mcp`, verifies that Homebrew's tap checkout `HEAD` and formula bytes match the produced commit, and runs `dattobcdr-mcp --version` and `dattobcdr-mcp --help` without Datto credentials.
 
 ## Replay and reconciliation
 
@@ -46,4 +44,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for local test commands and repository in
 
 <!--
 Created with: [polytoken:copilot/gemini-4-neon-long(medium)@0kb1vz-widow]
+Last updated with: [polytoken:copilot/gemini-4-neon-long(medium)@0kb1vz-widow]
 -->
