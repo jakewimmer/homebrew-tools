@@ -107,6 +107,16 @@ class VerifyScriptContractTests(unittest.TestCase):
     def test_installs_from_the_enrolled_tap(self):
         self.assertIn('brew install "jakewimmer/tools/dattobcdr-mcp"', self.text)
 
+    def test_repins_tap_to_expected_commit_before_install(self):
+        fetch = 'git -C "$tap_dir" fetch --force origin "$EXPECTED_COMMIT"'
+        checkout = 'git -C "$tap_dir" checkout --force "$EXPECTED_COMMIT"'
+        install = 'brew install "jakewimmer/tools/dattobcdr-mcp"'
+        self.assertIn(fetch, self.text)
+        self.assertIn(checkout, self.text)
+        self.assertLess(self.text.index(fetch), self.text.index(install))
+        self.assertLess(self.text.index(checkout), self.text.index(install))
+        self.assertIn('if [[ "$installed_head" != "$EXPECTED_COMMIT" ]]; then', self.text)
+
     def test_binds_real_tap_checkout_to_expected_commit(self):
         self.assertIn('brew --repository jakewimmer/tools', self.text)
         self.assertIn('rev-parse HEAD', self.text)

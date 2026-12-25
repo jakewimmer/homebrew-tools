@@ -17,6 +17,14 @@ fi
 export HOMEBREW_NO_AUTO_UPDATE=1
 export HOMEBREW_NO_INSTALL_CLEANUP=1
 
+tap_dir="$(brew --repository jakewimmer/tools)"
+installed_head="$(git -C "$tap_dir" rev-parse HEAD)"
+if [[ "$installed_head" != "$EXPECTED_COMMIT" ]]; then
+  # setup-homebrew pins to the dispatch event commit, which predates its produced commit.
+  git -C "$tap_dir" fetch --force origin "$EXPECTED_COMMIT"
+  git -C "$tap_dir" checkout --force "$EXPECTED_COMMIT"
+fi
+
 brew install "jakewimmer/tools/dattobcdr-mcp"
 
 # Bind Homebrew's actual tap checkout to the produced commit before
