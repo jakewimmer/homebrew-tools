@@ -138,7 +138,25 @@ class VerifyScriptContractTests(unittest.TestCase):
         self.assertIn("EXPECTED_COMMIT", self.text)
 
     def test_installed_formula_bytes_must_match(self):
-        self.assertIn("cmp -s", self.text)
+        # The installed formula is compared byte-for-byte against the
+        # produced commit's formula read from the pinned tap's Git object,
+        # not from the runner workspace (setup-homebrew replaces the
+        # workspace with its own clone, which may lag the produced commit).
+        git_show = (
+            'produced_formula="$(git -C "$tap_dir" show '
+            '"${EXPECTED_COMMIT}:Formula/${FORMULA_NAME}.rb")"'
+        )
+        self.assertIn(git_show, self.text)
+        self.assertIn(
+            'if [[ "$produced_formula" != "$installed_formula" ]]; then', self.text
+        )
+        self.assertIn("Installed formula bytes differ", self.text)
+        # The comparison binds the install to the produced commit, so it
+        # must happen after both the pin and the install.
+        checkout = 'git -C "$tap_dir" checkout --force "$EXPECTED_COMMIT"'
+        install = 'brew install "jakewimmer/tools/${FORMULA_NAME}"'
+        self.assertGreater(self.text.index(git_show), self.text.index(install))
+        self.assertGreater(self.text.index(git_show), self.text.index(checkout))
 
     def test_version_and_help_run_without_credentials(self):
         self.assertEqual(
