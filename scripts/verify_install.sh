@@ -20,7 +20,10 @@ case "$FORMULA_NAME" in
     exit 1
     ;;
 esac
-FORMULA_FILE="Formula/${FORMULA_NAME}.rb"
+# Resolve the tap checkout robustly: setup-homebrew may alter the runner's
+# workspace layout, so anchor to the Git repository root when available.
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+FORMULA_FILE="${REPO_ROOT}/Formula/${FORMULA_NAME}.rb"
 
 if [[ ! -f "$FORMULA_FILE" ]]; then
   echo "Bootstrap: no formula exists yet for ${FORMULA_NAME}; live installation is not available."
@@ -49,7 +52,7 @@ if [[ "$installed_head" != "$EXPECTED_COMMIT" ]]; then
   exit 1
 fi
 
-if ! cmp -s "$tap_dir/$FORMULA_FILE" "$FORMULA_FILE"; then
+if ! cmp -s "$tap_dir/Formula/${FORMULA_NAME}.rb" "$FORMULA_FILE"; then
   echo "Installed formula bytes differ from the produced commit's formula" >&2
   exit 1
 fi

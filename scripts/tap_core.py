@@ -927,9 +927,7 @@ def formula_source(bundle: ReleaseBundle) -> str:
             "    # from Homebrew's krb5 rather than only the system loader paths."
         )
         lines.append(
-            "    system Formula["
-            f'"{rpath_formula}"'
-            '].opt_bin/"patchelf", "--set-rpath",'
+            '    system Formula["patchelf"].opt_bin/"patchelf", "--set-rpath",'
         )
         lines.append(
             f'      HOMEBREW_PREFIX/"opt/{rpath_formula}/lib", bin/"{contract.binary_name}"'

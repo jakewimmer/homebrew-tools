@@ -351,7 +351,7 @@ class WinhostPlatformRejectionTests(unittest.TestCase):
             bundle_from_payloads("v0.1.0", winhost_payloads(), WINHOST_CONTRACT)
         )
         self.assertIn('depends_on "patchelf" => :build', text)
-        self.assertIn('system Formula["krb5"].opt_bin/"patchelf"', text)
+        self.assertIn('system Formula["patchelf"].opt_bin/"patchelf"', text)
         self.assertIn('--set-rpath', text)
         self.assertIn('HOMEBREW_PREFIX/"opt/krb5/lib"', text)
 
