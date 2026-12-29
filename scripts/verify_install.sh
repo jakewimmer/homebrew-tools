@@ -20,25 +20,27 @@ case "$FORMULA_NAME" in
     exit 1
     ;;
 esac
-# Resolve the tap checkout robustly: setup-homebrew may alter the runner's
-# workspace layout, so anchor to the Git repository root when available.
-REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-FORMULA_FILE="${REPO_ROOT}/Formula/${FORMULA_NAME}.rb"
-
-if [[ ! -f "$FORMULA_FILE" ]]; then
-  echo "Bootstrap: no formula exists yet for ${FORMULA_NAME}; live installation is not available."
-  exit 0
-fi
 
 export HOMEBREW_NO_AUTO_UPDATE=1
 export HOMEBREW_NO_INSTALL_CLEANUP=1
 
 tap_dir="$(brew --repository jakewimmer/tools)"
+
+# Pin the tap to the produced commit BEFORE any existence checks:
+# setup-homebrew replaces the runner workspace with its own clone of the tap,
+# which may lag the formula commit this run just produced. After the pin, the
+# tap content is authoritative for the produced commit.
 installed_head="$(git -C "$tap_dir" rev-parse HEAD)"
 if [[ "$installed_head" != "$EXPECTED_COMMIT" ]]; then
   # setup-homebrew pins to the dispatch event commit, which predates its produced commit.
   git -C "$tap_dir" fetch --force origin "$EXPECTED_COMMIT"
   git -C "$tap_dir" checkout --force "$EXPECTED_COMMIT"
+fi
+
+# Bootstrap: ask Homebrew whether the formula exists at the pinned commit.
+if ! brew info --json=v2 "jakewimmer/tools/${FORMULA_NAME}" > /dev/null 2>&1; then
+  echo "Bootstrap: no formula exists yet for ${FORMULA_NAME} at tap commit ${EXPECTED_COMMIT}; live installation is not available."
+  exit 0
 fi
 
 brew install "jakewimmer/tools/${FORMULA_NAME}"
@@ -52,13 +54,17 @@ if [[ "$installed_head" != "$EXPECTED_COMMIT" ]]; then
   exit 1
 fi
 
-if ! cmp -s "$tap_dir/Formula/${FORMULA_NAME}.rb" "$FORMULA_FILE"; then
+# The installed formula must match the produced commit's formula exactly
+# (read from the pinned tap's Git object, independent of any workspace).
+produced_formula="$(git -C "$tap_dir" show "${EXPECTED_COMMIT}:Formula/${FORMULA_NAME}.rb")"
+installed_formula="$(cat "$tap_dir/Formula/${FORMULA_NAME}.rb")"
+if [[ "$produced_formula" != "$installed_formula" ]]; then
   echo "Installed formula bytes differ from the produced commit's formula" >&2
   exit 1
 fi
 
 binary_path="$(brew --prefix)/bin/${FORMULA_NAME}"
-formula_version="$(sed -n 's/^  version "\(.*\)"$/\1/p' "$FORMULA_FILE")"
+formula_version="$(sed -n 's/^  version "\(.*\)"$/\1/p' "$tap_dir/Formula/${FORMULA_NAME}.rb")"
 
 # Credential hygiene: never let product credentials flow into verification.
 # (winhost-mcp needs no credentials to start; tools fail on missing tickets
