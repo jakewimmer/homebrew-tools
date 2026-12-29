@@ -6,13 +6,13 @@
 class WinhostMcp < Formula
   desc "Windows host diagnostics MCP server over strict-Kerberos PSRP with opt-in PowerShell execution"
   homepage "https://github.com/jakewimmer/winhost-mcp"
-  version "0.1.0"
+  version "0.1.1"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_linux do
     on_intel do
-      url "https://github.com/jakewimmer/winhost-mcp/releases/download/v0.1.0/winhost-mcp-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "e73d27437208caf2b98b5e556513ba43a03e790b5b563558f02e442d9b726921"
+      url "https://github.com/jakewimmer/winhost-mcp/releases/download/v0.1.1/winhost-mcp-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "a229e4435d122516b581eee85e008b6e193f2d5c76309d63ccfcbd00143e8130"
     end
   end
 
