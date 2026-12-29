@@ -8,6 +8,7 @@ from pathlib import Path
 
 import _support  # noqa: F401
 import fakes  # noqa: E402
+import tap_core  # noqa: E402
 import update_formula  # noqa: E402
 
 RELEASES_PAGE_1 = "/repos/jakewimmer/dattobcdr-mcp/releases?per_page=100&page=1"
@@ -32,7 +33,7 @@ class ReleasePaginationTests(unittest.TestCase):
             (200, [{"tag_name": "v2.4.0", "draft": False, "prerelease": False}]),
         )
 
-        tag = update_formula.pick_latest_stable_tag(transport)
+        tag = update_formula.pick_latest_stable_tag(transport, tap_core.DATTO_CONTRACT)
 
         self.assertEqual(tag, "v2.4.0")
         self.assertEqual(
@@ -47,7 +48,8 @@ class ReleasePaginationTests(unittest.TestCase):
             transport.on_json("GET", RELEASES_PAGE_2, (500, None))
 
             exit_code = fakes.run_updater(
-                ["--trigger", "schedule", "--repo-root", str(repo)], transport
+                ["--trigger", "schedule",
+            "--product", "dattobcdr-mcp", "--repo-root", str(repo)], transport
             )
 
         self.assertEqual(exit_code, 1)
@@ -67,7 +69,8 @@ class ReleasePaginationTests(unittest.TestCase):
             fakes.serve_release(transport, payloads, "v0.0.9")
 
             exit_code = fakes.run_updater(
-                ["--trigger", "schedule", "--repo-root", str(repo)], transport
+                ["--trigger", "schedule",
+            "--product", "dattobcdr-mcp", "--repo-root", str(repo)], transport
             )
 
             actual_formula = (repo / "Formula" / "dattobcdr-mcp.rb").read_text(

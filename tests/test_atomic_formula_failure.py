@@ -31,6 +31,7 @@ class AtomicFormulaFailureTests(unittest.TestCase):
         fakes.serve_release(transport, new_payloads, "v0.2.0")
         argv = [
             "--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp",
             "--tag", "v0.2.0",
             "--repo-root", str(self.repo),
         ]
@@ -69,6 +70,7 @@ class AtomicFormulaFailureTests(unittest.TestCase):
         fakes.serve_release(transport, new_payloads, "v0.2.0")
         argv = [
             "--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp",
             "--tag", "v0.2.0",
             "--repo-root", str(self.repo),
         ]

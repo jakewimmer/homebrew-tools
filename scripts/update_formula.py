@@ -32,15 +32,14 @@ from pathlib import Path
 
 from github_transport import GitHubApiError, GitHubTransport
 from tap_core import (
-    ENROLLED_SOURCE,
-    EVENT_TYPE,
-    FORMULA_PATH,
+    DATTO_CONTRACT,
     MANIFEST_NAME,
+    ProductContract,
     ReleaseBundle,
     TapContractError,
     bundle_from_payloads,
     check_asset_name_set,
-    expected_archive_names,
+    contract_for_source,
     expected_asset_names,
     formula_source,
     is_canonical_tag,
@@ -82,15 +81,22 @@ def run_git(args: list[str], repo_root: Path) -> str:
     return completed.stdout
 
 
-def resolve_trigger_tag(args: argparse.Namespace) -> str | None:
-    """Extract the tag hint for the trigger, or None to reconcile latest.
+def resolve_trigger(args: argparse.Namespace) -> tuple[ProductContract, str | None]:
+    """Resolve the producing contract and the tag hint for the trigger.
 
-    The dispatch payload is validated against the enrolled contract and
-    used only as a hint; the release itself is re-fetched and re-verified
-    from the authoritative source afterwards.
+    The dispatch payload decides the producer for repository_dispatch; an
+    unrecognized producer fails here, before any network call or write. For
+    workflow_dispatch and schedule the product is explicit (`--product`),
+    and the tag hint is optional (None reconciles to the latest stable
+    release).
+
+    The payload is validated against the enrolled contract and used only as
+    a hint; the release itself is re-fetched and re-verified from the
+    authoritative source afterwards.
 
     Raises:
-        UpdaterError: when the payload violates the enrolled contract.
+        UpdaterError: when the payload violates the enrolled contract or the
+            product argument is missing/unknown.
     """
     if args.trigger == "repository_dispatch":
         event_path = os.environ.get("GITHUB_EVENT_PATH")
@@ -103,16 +109,34 @@ def resolve_trigger_tag(args: argparse.Namespace) -> str | None:
         problems = payload_problems(str(event.get("action", "")), payload)
         if problems:
             raise UpdaterError("dispatch payload rejected: " + "; ".join(problems))
-        return str(payload["tag"])
-    if args.trigger == "workflow_dispatch":
-        return args.tag
-    return None
+        contract = contract_for_source(payload["repository"])
+        return contract, str(payload["tag"])
+    if not args.product:
+        raise UpdaterError(
+            "--product is required for workflow_dispatch and schedule runs; "
+            "enrolled products: dattobcdr-mcp, winhost-mcp"
+        )
+    contract = contract_by_formula_name(args.product)
+    return contract, args.tag
 
 
-def fetch_release(transport: GitHubTransport, tag: str) -> dict | None:
+def contract_by_formula_name(name: str) -> ProductContract:
+    """Resolve the contract whose formula name matches, failing otherwise."""
+    from tap_core import PRODUCT_CONTRACTS
+
+    for contract in PRODUCT_CONTRACTS.values():
+        if contract.formula_name == name:
+            return contract
+    raise UpdaterError(
+        f"unknown product {name!r}; enrolled products: "
+        f"{sorted(c.formula_name for c in PRODUCT_CONTRACTS.values())}"
+    )
+
+
+def fetch_release(transport: GitHubTransport, tag: str, contract: ProductContract) -> dict | None:
     """Look up the upstream release by tag; None means none exists."""
     status, release = transport.request_json(
-        "GET", f"/repos/{ENROLLED_SOURCE}/releases/tags/{tag}"
+        "GET", f"/repos/{contract.source}/releases/tags/{tag}"
     )
     if status == 404:
         return None
@@ -122,56 +146,60 @@ def fetch_release(transport: GitHubTransport, tag: str) -> dict | None:
 
 
 def download_release_assets(
-    transport: GitHubTransport, release: dict, tag: str
+    transport: GitHubTransport, release: dict, tag: str, contract: ProductContract
 ) -> dict[str, bytes]:
     """Download every release asset through bounded API endpoints.
 
-    The asset set must match the tag's contract exactly: four Unix archives
-    plus the manifest for v0.1.0, plus the Windows ZIP for v0.1.1 and later.
+    The asset set must match the tag's producer contract exactly.
     """
     names = release_asset_names(release)
-    problems = check_asset_name_set(names, expected_asset_names(tag))
+    problems = check_asset_name_set(names, contract.expected_asset_names(tag))
     if problems:
         raise UpdaterError("release assets rejected: " + "; ".join(problems))
     urls = {asset["name"]: asset["url"] for asset in release.get("assets", [])}
     return {name: transport.download(urls[name]) for name in names}
 
 
-def fetch_and_verify_bundle(transport: GitHubTransport, tag: str) -> ReleaseBundle:
+def fetch_and_verify_bundle(
+    transport: GitHubTransport, tag: str, contract: ProductContract
+) -> ReleaseBundle:
     """Fetch and fully verify a release; anything unusual fails unchanged.
 
     Every asset is downloaded and verified, including the Windows ZIP for
-    versions that ship one, but only the four Unix archive digests reach
-    the rendered formula.
+    contracts that ship one, but only the formula-target archive digests
+    reach the rendered formula.
 
     Raises:
         UpdaterError: when the release, manifest, checksums, or archive
             structure violates the contract.
     """
-    release = fetch_release(transport, tag)
+    release = fetch_release(transport, tag, contract)
     if release is None:
-        raise UpdaterError(f"no release exists for {tag!r} in {ENROLLED_SOURCE}")
-    problems = release_problems(release, tag)
+        raise UpdaterError(f"no release exists for {tag!r} in {contract.source}")
+    problems = release_problems(release, tag, contract)
     if problems:
         raise UpdaterError("release rejected: " + "; ".join(problems))
-    payloads = download_release_assets(transport, release, tag)
+    payloads = download_release_assets(transport, release, tag, contract)
     manifest = parse_checksum_manifest(
-        payloads[MANIFEST_NAME].decode("ascii"), expected_archive_names(tag)
+        payloads[contract.manifest_name].decode("ascii"),
+        contract.expected_archive_names(tag),
     )
-    problems = verify_asset_payloads(manifest, payloads)
-    for archive_name in expected_archive_names(tag):
-        problems.extend(validate_release_archive(archive_name, payloads[archive_name]))
+    problems = verify_asset_payloads(manifest, payloads, contract.manifest_name)
+    for archive_name in contract.expected_archive_names(tag):
+        problems.extend(
+            validate_release_archive(archive_name, payloads[archive_name], contract)
+        )
     if problems:
         raise UpdaterError("release bytes rejected: " + "; ".join(problems))
-    return bundle_from_payloads(tag, payloads)
+    return bundle_from_payloads(tag, payloads, contract)
 
 
-def pick_latest_stable_tag(transport: GitHubTransport) -> str | None:
+def pick_latest_stable_tag(transport: GitHubTransport, contract: ProductContract) -> str | None:
     """Return the newest stable published tag, or None when there is none."""
     candidates: list[str] = []
     for page in range(1, 11):
         status, releases = transport.request_json(
-            "GET", f"/repos/{ENROLLED_SOURCE}/releases?per_page=100&page={page}"
+            "GET", f"/repos/{contract.source}/releases?per_page=100&page={page}"
         )
         if status != 200 or not isinstance(releases, list):
             raise UpdaterError(f"listing releases page {page} failed with HTTP {status}")
@@ -194,9 +222,9 @@ def pick_latest_stable_tag(transport: GitHubTransport) -> str | None:
     return max(candidates, key=lambda tag: version_key(tag_version(tag)))
 
 
-def read_formula(repo_root: Path) -> str | None:
+def read_formula(repo_root: Path, contract: ProductContract) -> str | None:
     """Return current formula text, or None when the tap has no formula."""
-    path = repo_root / FORMULA_PATH
+    path = repo_root / contract.formula_path
     if not path.is_file():
         return None
     return path.read_text(encoding="utf-8")
@@ -232,8 +260,8 @@ def current_commit(repo_root: Path) -> str:
     return run_git(["rev-parse", "HEAD"], repo_root).strip()
 
 
-def commit_and_push(repo_root: Path, tag: str) -> None:
-    """Commit only the allowlisted formula and push without force.
+def commit_and_push(repo_root: Path, tag: str, contract: ProductContract) -> None:
+    """Commit only the allowlisted product formula and push without force.
 
     Raises:
         UpdaterError: on unrelated working-tree changes, commit failure,
@@ -241,17 +269,17 @@ def commit_and_push(repo_root: Path, tag: str) -> None:
     """
     status_lines = run_git(["status", "--porcelain", "-uall"], repo_root).splitlines()
     changed = {line[3:].strip() for line in status_lines if line.strip()}
-    unexpected = changed - {FORMULA_PATH}
+    unexpected = changed - {contract.formula_path}
     if unexpected:
         raise UpdaterError(
             f"refusing to commit unrelated changes: {sorted(unexpected)}"
         )
-    run_git(["add", "--", FORMULA_PATH], repo_root)
+    run_git(["add", "--", contract.formula_path], repo_root)
     run_git(
         [
             "-c", "user.name=github-actions[bot]",
             "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-            "commit", "-m", f"dattobcdr-mcp {tag}",
+            "commit", "-m", f"{contract.formula_name} {tag}",
         ],
         repo_root,
     )
@@ -272,7 +300,7 @@ def write_outputs(committed: bool, commit: str, tag: str) -> None:
 
 
 def main() -> int:
-    """Verify the release and update the tap formula, or fail unchanged."""
+    """Verify the release and update the product formula, or fail unchanged."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--trigger",
@@ -283,27 +311,43 @@ def main() -> int:
     parser.add_argument(
         "--tag", help="release tag for workflow_dispatch replay (optional)"
     )
+    parser.add_argument(
+        "--product",
+        help=(
+            "formula name of the product to reconcile "
+            "(dattobcdr-mcp or winhost-mcp); required for workflow_dispatch "
+            "and schedule, ignored for repository_dispatch where the payload "
+            "decides"
+        ),
+    )
     parser.add_argument("--repo-root", type=Path, default=Path("."), help="tap checkout")
     args = parser.parse_args()
 
     try:
         transport = GitHubTransport.from_environment()
-        tag_hint = resolve_trigger_tag(args)
-        tag = tag_hint if tag_hint is not None else pick_latest_stable_tag(transport)
+        contract, tag_hint = resolve_trigger(args)
+        tag = (
+            tag_hint
+            if tag_hint is not None
+            else pick_latest_stable_tag(transport, contract)
+        )
         if tag is None:
             print(
-                f"no stable published upstream release in {ENROLLED_SOURCE}; "
+                f"no stable published upstream release in {contract.source}; "
                 "nothing to do (bootstrap)"
             )
             write_outputs(committed=False, commit=current_commit(args.repo_root), tag="")
             return 0
-        bundle = fetch_and_verify_bundle(transport, tag)
-        current_text = read_formula(args.repo_root)
+        bundle = fetch_and_verify_bundle(transport, tag, contract)
+        current_text = read_formula(args.repo_root, contract)
         decision = update_decision(current_text, bundle)
         if decision == "noop":
             print(f"formula already matches {bundle.tag}; no-op replay")
             write_outputs(
-                committed=False, commit=current_commit(args.repo_root), tag=bundle.tag
+                committed=False,
+                commit=current_commit(args.repo_root),
+                tag=bundle.tag,
+                formula=contract.formula_path,
             )
             return 0
         if decision == "reject":
@@ -311,16 +355,34 @@ def main() -> int:
                 f"update rejected for {bundle.tag}: older version, same-version "
                 "divergence, or malformed existing formula; formula left unchanged"
             )
-        atomic_replace(args.repo_root / FORMULA_PATH, formula_source(bundle))
-        commit_and_push(args.repo_root, bundle.tag)
+        atomic_replace(args.repo_root / contract.formula_path, formula_source(bundle))
+        commit_and_push(args.repo_root, bundle.tag, contract)
         commit = current_commit(args.repo_root)
         verb = "created" if decision == "create" else "updated"
         print(f"formula {verb} for {bundle.tag}; pushed commit {commit}")
-        write_outputs(committed=True, commit=commit, tag=bundle.tag)
+        write_outputs(
+            committed=True, commit=commit, tag=bundle.tag, formula=contract.formula_path
+        )
         return 0
     except (UpdaterError, TapContractError, GitHubApiError, OSError) as error:
         print(f"tap update failed: {error}", file=sys.stderr)
         return 1
+
+
+def write_outputs(committed: bool, commit: str, tag: str, formula: str = "") -> None:
+    """Emit committed=/commit=/tag=/formula= lines to $GITHUB_OUTPUT."""
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    lines = [
+        f"committed={'true' if committed else 'false'}",
+        f"commit={commit}",
+        f"tag={tag}",
+        f"formula={formula}",
+    ]
+    if not output_path:
+        print("\n".join(lines))
+        return
+    with open(output_path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":

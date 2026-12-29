@@ -48,6 +48,7 @@ class StalePushRejectionTests(unittest.TestCase):
         code = fakes.run_updater(
             [
                 "--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp",
                 "--tag", "v0.1.0",
                 "--repo-root", str(self.updater_repo),
             ],
@@ -66,7 +67,8 @@ class StalePushRejectionTests(unittest.TestCase):
         fakes.git("config", "user.email", "test@example.com", cwd=fresh)
         fakes.git("config", "user.name", "tap-test", cwd=fresh)
         code = fakes.run_updater(
-            ["--trigger", "workflow_dispatch", "--tag", "v0.1.0", "--repo-root", str(fresh)],
+            ["--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp", "--tag", "v0.1.0", "--repo-root", str(fresh)],
             transport,
         )
         self.assertEqual(code, 0)

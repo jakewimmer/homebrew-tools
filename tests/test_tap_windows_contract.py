@@ -375,7 +375,8 @@ class LocalFilenameMismatchReleasePathTests(unittest.TestCase):
         fakes.serve_release(transport, payloads, "v0.1.1")
 
         argv = [
-            "--trigger", "workflow_dispatch", "--tag", "v0.1.1",
+            "--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp", "--tag", "v0.1.1",
             "--repo-root", str(self.repo),
         ]
         with (
@@ -403,7 +404,8 @@ class WindowsRejectionUnchangedTests(unittest.TestCase):
 
     def run_update(self, tag: str = "v0.1.1") -> int:
         return fakes.run_updater(
-            ["--trigger", "workflow_dispatch", "--tag", tag, "--repo-root", str(self.repo)],
+            ["--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp", "--tag", tag, "--repo-root", str(self.repo)],
             self.transport,
         )
 

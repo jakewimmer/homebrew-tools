@@ -224,7 +224,8 @@ class RejectedUpdateLeavesFormulaIdenticalTests(unittest.TestCase):
         transport = fakes.FakeTransport()
         fakes.serve_release(transport, payloads, "v0.2.0")
         code = fakes.run_updater(
-            ["--trigger", "workflow_dispatch", "--tag", "v0.2.0", "--repo-root", str(self.repo)],
+            ["--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp", "--tag", "v0.2.0", "--repo-root", str(self.repo)],
             transport,
         )
         self.assertEqual(code, 1)
@@ -248,7 +249,8 @@ class RejectedUpdateLeavesFormulaIdenticalTests(unittest.TestCase):
         transport = fakes.FakeTransport()
         fakes.serve_release(transport, payloads, "v0.2.0")
         code = fakes.run_updater(
-            ["--trigger", "workflow_dispatch", "--tag", "v0.2.0", "--repo-root", str(self.repo)],
+            ["--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp", "--tag", "v0.2.0", "--repo-root", str(self.repo)],
             transport,
         )
         self.assertEqual(code, 1)

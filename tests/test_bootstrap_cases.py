@@ -36,7 +36,8 @@ class TapBootstrapCasesTests(unittest.TestCase):
             "GET", "/repos/jakewimmer/dattobcdr-mcp/releases?per_page=100&page=1", (200, [])
         )
         code = fakes.run_updater(
-            ["--trigger", "schedule", "--repo-root", str(self.repo)], transport
+            ["--trigger", "schedule",
+            "--product", "dattobcdr-mcp", "--repo-root", str(self.repo)], transport
         )
         self.assertEqual(code, 0)
         self.assertFalse((self.repo / "Formula" / "dattobcdr-mcp.rb").exists())
@@ -47,7 +48,8 @@ class TapBootstrapCasesTests(unittest.TestCase):
         transport = fakes.FakeTransport()
         fakes.serve_release(transport, payloads, "v0.1.0")
         code = fakes.run_updater(
-            ["--trigger", "workflow_dispatch", "--tag", "v0.1.0", "--repo-root", str(self.repo)],
+            ["--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp", "--tag", "v0.1.0", "--repo-root", str(self.repo)],
             transport,
         )
         self.assertEqual(code, 0)
@@ -65,7 +67,8 @@ class TapBootstrapCasesTests(unittest.TestCase):
         transport = fakes.FakeTransport()
         fakes.serve_release(transport, payloads, "v0.1.0")
         code = fakes.run_updater(
-            ["--trigger", "workflow_dispatch", "--tag", "v0.1.0", "--repo-root", str(self.repo)],
+            ["--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp", "--tag", "v0.1.0", "--repo-root", str(self.repo)],
             transport,
         )
         self.assertEqual(code, 1)
@@ -81,7 +84,8 @@ class TapBootstrapCasesTests(unittest.TestCase):
             "GET", "/repos/jakewimmer/dattobcdr-mcp/releases/tags/v0.9.9", (404, None)
         )
         code = fakes.run_updater(
-            ["--trigger", "workflow_dispatch", "--tag", "v0.9.9", "--repo-root", str(self.repo)],
+            ["--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp", "--tag", "v0.9.9", "--repo-root", str(self.repo)],
             transport,
         )
         self.assertEqual(code, 1)

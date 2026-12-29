@@ -1,10 +1,12 @@
 name: Update formula
 
-# Receives verified release notifications from the enrolled producer
-# (jakewimmer/dattobcdr-mcp), replays specific tags on demand, and
-# reconciles daily. The dispatch payload is a hint only: every trigger
-# re-fetches and fully re-verifies the authoritative release before any
-# write.
+# Receives verified release notifications from the enrolled producers
+# (jakewimmer/dattobcdr-mcp and jakewimmer/winhost-mcp), replays specific
+# tags on demand, and reconciles daily. For repository_dispatch events the
+# payload decides which producer's formula is updated; reconciliation runs
+# cover both products independently. The payload is a hint only: every
+# trigger re-fetches and fully re-verifies the authoritative release before
+# any write.
 
 on:
   repository_dispatch:
@@ -59,11 +61,25 @@ jobs:
           TRIGGER_EVENT: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          python3 scripts/update_formula.py \
-            --trigger "$TRIGGER_EVENT" \
-            ${INPUT_TAG:+--tag "$INPUT_TAG"}
+          set -euo pipefail
+          if [ "$TRIGGER_EVENT" = "repository_dispatch" ]; then
+            # The dispatch payload's repository selects the product; an
+            # unrecognized producer fails before any write.
+            python3 scripts/update_formula.py --trigger "$TRIGGER_EVENT"
+          else
+            # Reconciliation covers every enrolled product independently so
+            # one product's stale release never blocks the other.
+            for product in dattobcdr-mcp winhost-mcp; do
+              PRODUCT_NAME="$product" python3 scripts/update_formula.py \
+                --trigger "$TRIGGER_EVENT" \
+                --product "$product" \
+                ${INPUT_TAG:+--tag "$INPUT_TAG"}
+            done
+          fi
 
-  verify:
+  verify-datto:
+    # Install verification for the Datto formula: all four rendered targets.
+    # An unchanged formula still verifies: the tap must stay installable.
     needs: update
     strategy:
       fail-fast: false
@@ -89,4 +105,29 @@ jobs:
       - name: Verify installed formula binds this tap commit
         env:
           EXPECTED_COMMIT: ${{ needs.update.outputs.commit }}
-        run: bash scripts/verify_install.sh
+        run: bash scripts/verify_install.sh dattobcdr-mcp
+
+  verify-winhost:
+    # Install verification for the winhost formula: exactly the one rendered
+    # target (Linux x86_64 GNU). Other platforms are not rendered and are
+    # not offered for this product; unsupported platforms fail explicitly.
+    needs: update
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out the produced commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.update.outputs.commit }}
+      - name: Set up Homebrew
+        uses: Homebrew/actions/setup-homebrew@adc387859055a3361ce97cd8b835d79563269a3f # setup-homebrew 2026.12.21.1
+      - name: Verify installed formula binds this tap commit
+        env:
+          EXPECTED_COMMIT: ${{ needs.update.outputs.commit }}
+        run: bash scripts/verify_install.sh winhost-mcp

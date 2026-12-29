@@ -18,35 +18,9 @@ import zipfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-ENROLLED_SOURCE = "jakewimmer/dattobcdr-mcp"
 TAP_REPOSITORY = "jakewimmer/homebrew-tools"
-EVENT_TYPE = "homebrew-tools-release"
-FORMULA_NAME = "dattobcdr-mcp"
-FORMULA_PATH = "Formula/dattobcdr-mcp.rb"
+
 MANIFEST_NAME = "SHA256SUMS"
-BINARY_NAME = "dattobcdr-mcp"
-
-TARGETS = (
-    "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
-    "aarch64-unknown-linux-gnu",
-    "x86_64-unknown-linux-gnu",
-)
-ARCHIVE_NAMES = tuple(f"{FORMULA_NAME}-{target}.tar.gz" for target in TARGETS)
-UNIX_ONLY_ASSET_NAMES = frozenset({*ARCHIVE_NAMES, MANIFEST_NAME})
-
-WINDOWS_TARGET = "x86_64-pc-windows-msvc"
-WINDOWS_BINARY_NAME = "dattobcdr-mcp.exe"
-WINDOWS_ARCHIVE_NAME = f"{FORMULA_NAME}-{WINDOWS_TARGET}.zip"
-FULL_ASSET_NAMES = frozenset({*ARCHIVE_NAMES, WINDOWS_ARCHIVE_NAME, MANIFEST_NAME})
-
-# The asset contract is bound to the release version: v0.1.0 ships exactly
-# the four Unix archives plus the manifest, and v0.1.1 and later add the
-# Windows ZIP. No contract exists before v0.1.0, so older versions fail
-# instead of silently matching either shape. The formula keeps rendering
-# exactly the four Unix targets for every version.
-FIRST_RELEASED_VERSION = (0, 1, 0)
-WINDOWS_INTRODUCED_VERSION = (0, 1, 1)
 
 _TAG_PATTERN = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 _VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
@@ -61,6 +35,208 @@ ZIP_MEMBER_LIMIT_BYTES = 64 * 1024 * 1024
 _ZIP_FILE_TYPE_MASK = 0o170000
 _ZIP_REGULAR_FILE_TYPE = 0o100000
 _ZIP_SYMLINK_FILE_TYPE = 0o120000
+
+
+@dataclass(frozen=True)
+class ProductContract:
+    """Immutable binding of one enrolled producer to its tap surface.
+
+    Each source repository owns exactly one contract: its formula path,
+    executable name, release asset inventory and version rules, and the
+    platform targets the formula renders. Contracts are data, not plugins:
+    only the two enrolled producers below are accepted, and every field is
+    part of the reviewed tap contract.
+    """
+
+    source: str
+    event_type: str
+    formula_name: str
+    formula_path: str
+    binary_name: str
+    manifest_name: str
+    # All platform targets with release archives, in formula-render order
+    # grouped by OS.
+    build_targets: tuple[str, ...]
+    # Targets actually rendered into the formula (installation targets).
+    formula_targets: tuple[str, ...]
+    windows_target: str | None
+    windows_binary_name: str | None
+    # The version at which the full asset inventory (including Windows)
+    # becomes required; None when no Windows archive exists in the contract.
+    windows_introduced_version: tuple[int, int, int] | None
+    first_released_version: tuple[int, int, int]
+    description: str
+    # Homebrew formula dependencies declared for the runtime (verified
+    # against the built artifact during staged install testing).
+    depends_on: tuple[str, ...] = ()
+    # Extra lines appended to the formula's `test do` block (per product).
+    test_block_extra: tuple[str, ...] = ()
+    # Library whose Homebrew opt/lib path is added as a RUNPATH to the
+    # prebuilt binary at install time (patchelf). None for products whose
+    # binaries resolve their runtime libraries without a Homebrew path.
+    patchelf_rpath_formula: str | None = None
+
+    @property
+    def archive_names(self) -> tuple[str, ...]:
+        """Archive names (no manifest) for every build target, in order."""
+        return tuple(
+            f"{self.formula_name}-{target}.tar.gz" for target in self.build_targets
+        )
+
+    @property
+    def windows_archive_name(self) -> str | None:
+        if self.windows_target is None:
+            return None
+        return f"{self.formula_name}-{self.windows_target}.zip"
+
+    def unix_only_asset_names(self) -> frozenset[str]:
+        """Asset set before the Windows archive is required."""
+        return frozenset({*self.archive_names, self.manifest_name})
+
+    def full_asset_names(self) -> frozenset[str]:
+        """Asset set once the Windows archive is required (or always, when
+        the contract has no Windows archive)."""
+        windows = self.windows_archive_name
+        if windows is None:
+            return self.unix_only_asset_names()
+        return frozenset({*self.archive_names, windows, self.manifest_name})
+
+    def expected_asset_names(self, tag: str) -> frozenset[str]:
+        """Exact published asset set required for a release tag.
+
+        Raises:
+            TapContractError: when the tag is not canonical or predates the
+                first released contract.
+        """
+        version = version_key(tag_version(tag))
+        if version < self.first_released_version:
+            raise TapContractError(
+                f"tag {tag!r} predates the first released contract for "
+                f"{self.source}: v"
+                f"{self.first_released_version[0]}.{self.first_released_version[1]}"
+                f".{self.first_released_version[2]}; no asset contract is "
+                "defined for it"
+            )
+        introduced = self.windows_introduced_version
+        if self.windows_archive_name is None or introduced is None:
+            return self.full_asset_names()
+        if version < introduced:
+            return self.unix_only_asset_names()
+        return self.full_asset_names()
+
+    def expected_archive_names(self, tag: str) -> tuple[str, ...]:
+        """Archive names (without the manifest) required for a tag."""
+        assets = self.expected_asset_names(tag)
+        windows = self.windows_archive_name
+        return tuple(sorted(assets - {self.manifest_name}))
+
+
+# The two enrolled producers. Unrecognized source repositories are rejected
+# before any write; cross-product asset or formula substitutions cannot be
+# expressed because every function resolves through one of these contracts.
+DATTO_CONTRACT = ProductContract(
+    source="jakewimmer/dattobcdr-mcp",
+    event_type="homebrew-tools-release",
+    formula_name="dattobcdr-mcp",
+    formula_path="Formula/dattobcdr-mcp.rb",
+    binary_name="dattobcdr-mcp",
+    manifest_name=MANIFEST_NAME,
+    build_targets=(
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+    ),
+    formula_targets=(
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+    ),
+    windows_target="x86_64-pc-windows-msvc",
+    windows_binary_name="dattobcdr-mcp.exe",
+    windows_introduced_version=(0, 1, 1),
+    first_released_version=(0, 1, 0),
+    description="Read-only MCP server for inspecting Datto BCDR appliances",
+)
+
+WINHOST_CONTRACT = ProductContract(
+    source="jakewimmer/winhost-mcp",
+    event_type="homebrew-tools-release",
+    formula_name="winhost-mcp",
+    formula_path="Formula/winhost-mcp.rb",
+    binary_name="winhost-mcp",
+    manifest_name=MANIFEST_NAME,
+    build_targets=("x86_64-unknown-linux-gnu",),
+    formula_targets=("x86_64-unknown-linux-gnu",),
+    windows_target="x86_64-pc-windows-msvc",
+    windows_binary_name="winhost-mcp.exe",
+    windows_introduced_version=(0, 1, 0),
+    first_released_version=(0, 1, 0),
+    description=(
+        "Windows host diagnostics MCP server over strict-Kerberos PSRP "
+        "with opt-in PowerShell execution"
+    ),
+    depends_on=("krb5",),
+    patchelf_rpath_formula="krb5",
+    test_block_extra=(
+        "    # MCP smoke over stdio: initialize and require a server identity",
+        "    # response. Needs no Kerberos tickets and contacts no hosts.",
+        "    require \"open3\"",
+        "    require \"json\"",
+        "    init = JSON.generate({jsonrpc: \"2.0\", id: 0, method: \"initialize\",",
+        "      params: {protocolVersion: \"2025-06-18\", capabilities: {},",
+        "      clientInfo: {name: \"brew-test\", version: \"0\"}}})",
+        "    stdout, stderr, status = Open3.capture3(binary, stdin_data: init + \"\\n\",",
+        "      binmode: true)",
+        "    refute_includes stderr, \"error\" unless stderr.empty?",
+        "    assert status.success?, \"server exited #{status.exitstatus}\"",
+        "    response = JSON.parse(stdout.lines.first)",
+        "    assert_equal \"winhost-mcp\", response.dig(\"result\", \"serverInfo\", \"name\")",
+    ),
+)
+
+PRODUCT_CONTRACTS: Mapping[str, ProductContract] = {
+    DATTO_CONTRACT.source: DATTO_CONTRACT,
+    WINHOST_CONTRACT.source: WINHOST_CONTRACT,
+}
+
+
+def contract_for_source(source: object) -> ProductContract:
+    """Resolve the enrolled contract for a source repository.
+
+    Raises:
+        TapContractError: for anything other than the two enrolled
+            producers, so unrecognized payloads fail before any write.
+    """
+    if not isinstance(source, str):
+        raise TapContractError(f"payload repository {source!r} is not a string")
+    contract = PRODUCT_CONTRACTS.get(source)
+    if contract is None:
+        raise TapContractError(
+            f"payload repository {source!r} is not an enrolled producer; "
+            f"enrolled sources are {sorted(PRODUCT_CONTRACTS)}"
+        )
+    return contract
+
+
+# Backwards-compatible module-level names: the Datto contract was the only
+# producer when these were introduced, and the existing tests and callers
+# import them. They are derived from the registry, never independent.
+ENROLLED_SOURCE = DATTO_CONTRACT.source
+EVENT_TYPE = DATTO_CONTRACT.event_type
+FORMULA_NAME = DATTO_CONTRACT.formula_name
+FORMULA_PATH = DATTO_CONTRACT.formula_path
+BINARY_NAME = DATTO_CONTRACT.binary_name
+TARGETS = DATTO_CONTRACT.build_targets
+ARCHIVE_NAMES = DATTO_CONTRACT.archive_names
+UNIX_ONLY_ASSET_NAMES = DATTO_CONTRACT.unix_only_asset_names()
+WINDOWS_TARGET = DATTO_CONTRACT.windows_target
+WINDOWS_BINARY_NAME = DATTO_CONTRACT.windows_binary_name
+WINDOWS_ARCHIVE_NAME = DATTO_CONTRACT.windows_archive_name
+FULL_ASSET_NAMES = DATTO_CONTRACT.full_asset_names()
+FIRST_RELEASED_VERSION = DATTO_CONTRACT.first_released_version
+WINDOWS_INTRODUCED_VERSION = DATTO_CONTRACT.windows_introduced_version
 
 
 class TapContractError(ValueError):
@@ -98,24 +274,14 @@ def version_key(version: str) -> tuple[int, int, int]:
 def expected_asset_names(tag: str) -> frozenset[str]:
     """Return the exact published asset set required for a release tag.
 
-    v0.1.0 must contain exactly the four Unix archives plus SHA256SUMS,
-    and v0.1.1 and later additionally require the Windows ZIP. Versions
-    older than v0.1.0 have no defined contract and raise, so unknown
-    historic tags fail instead of silently matching either shape.
+    Datto-contract wrapper retained for existing callers; every real release
+    path resolves its contract from the producer first.
 
     Raises:
         TapContractError: when the tag is not canonical or predates the
             first released contract.
     """
-    version = version_key(tag_version(tag))
-    if version < FIRST_RELEASED_VERSION:
-        raise TapContractError(
-            f"tag {tag!r} predates the first released contract v0.1.0; "
-            "no asset contract is defined for it"
-        )
-    if version < WINDOWS_INTRODUCED_VERSION:
-        return UNIX_ONLY_ASSET_NAMES
-    return FULL_ASSET_NAMES
+    return DATTO_CONTRACT.expected_asset_names(tag)
 
 
 def expected_archive_names(tag: str) -> tuple[str, ...]:
@@ -124,27 +290,32 @@ def expected_archive_names(tag: str) -> tuple[str, ...]:
     Raises:
         TapContractError: via expected_asset_names for unsupported tags.
     """
-    return tuple(sorted(expected_asset_names(tag) - {MANIFEST_NAME}))
+    return DATTO_CONTRACT.expected_archive_names(tag)
 
 
 def payload_problems(event_type: str, payload: Mapping[str, object]) -> list[str]:
-    """Validate a dispatch payload against the single enrolled contract.
+    """Validate a dispatch payload against the enrolled producer contracts.
 
-    The payload is a hint only: every accepted value must name the one
-    enrolled producer and a canonical tag, and no other keys are allowed.
+    The payload is a hint only: every accepted value must name one of the
+    enrolled producers, its event type must match that producer's contract,
+    and a canonical tag must be present with no other keys. An unrecognized
+    producer is reported here, which fails the run before any write.
     """
     problems: list[str] = []
-    if event_type != EVENT_TYPE:
-        problems.append(f"event type must be {EVENT_TYPE!r}, got {event_type!r}")
+    source = payload.get("repository")
+    try:
+        contract = contract_for_source(source)
+    except TapContractError as error:
+        problems.append(str(error))
+        return problems
+    if event_type != contract.event_type:
+        problems.append(
+            f"event type must be {contract.event_type!r}, got {event_type!r}"
+        )
     allowed = {"repository", "tag"}
     unexpected = sorted(set(payload) - allowed)
     if unexpected:
         problems.append(f"payload has unexpected keys: {unexpected}")
-    if payload.get("repository") != ENROLLED_SOURCE:
-        problems.append(
-            f"payload repository must be {ENROLLED_SOURCE!r}, "
-            f"got {payload.get('repository')!r}"
-        )
     tag = payload.get("tag")
     if not isinstance(tag, str) or not is_canonical_tag(tag):
         problems.append(f"payload tag {tag!r} is not a canonical vX.Y.Z release tag")
@@ -198,7 +369,11 @@ def check_asset_name_set(
     return problems
 
 
-def release_problems(release: Mapping[str, object], tag: str) -> list[str]:
+def release_problems(
+    release: Mapping[str, object],
+    tag: str,
+    contract: ProductContract = DATTO_CONTRACT,
+) -> list[str]:
     """Validate that a release is a published, non-prerelease, matching match."""
     problems: list[str] = []
     if release.get("draft"):
@@ -214,7 +389,7 @@ def release_problems(release: Mapping[str, object], tag: str) -> list[str]:
     except TapContractError as error:
         problems.append(str(error))
         return problems
-    problems.extend(check_asset_name_set(names, expected_asset_names(tag)))
+    problems.extend(check_asset_name_set(names, contract.expected_asset_names(tag)))
     return problems
 
 
@@ -292,11 +467,13 @@ def validate_checksums(
 
 
 def verify_asset_payloads(
-    manifest: Mapping[str, str], payloads: Mapping[str, bytes]
+    manifest: Mapping[str, str],
+    payloads: Mapping[str, bytes],
+    manifest_name: str = MANIFEST_NAME,
 ) -> list[str]:
     """Validate archive payloads, ignoring the manifest's own bytes."""
     archive_payloads = {
-        name: data for name, data in payloads.items() if name != MANIFEST_NAME
+        name: data for name, data in payloads.items() if name != manifest_name
     }
     return validate_checksums(manifest, archive_payloads)
 
@@ -347,8 +524,9 @@ def inspect_archive(data: bytes) -> list[ArchiveMember]:
         raise TapContractError(f"unreadable archive: {error}") from error
 
 
-def validate_archive(data: bytes) -> list[str]:
-    """Require exactly one regular executable root member named dattobcdr-mcp."""
+def validate_archive(data: bytes, binary_name: str = BINARY_NAME) -> list[str]:
+    """Require exactly one regular executable root member with the product
+    binary name."""
     problems: list[str] = []
     try:
         members = inspect_archive(data)
@@ -361,9 +539,9 @@ def validate_archive(data: bytes) -> list[str]:
         )
         return problems
     member = members[0]
-    if member.name != BINARY_NAME:
+    if member.name != binary_name:
         problems.append(
-            f"archive member must be named {BINARY_NAME!r} at the root, "
+            f"archive member must be named {binary_name!r} at the root, "
             f"found {member.name!r}"
         )
     if member.kind != "file":
@@ -522,11 +700,11 @@ def _read_zip_member_bounded(data: bytes, info: zipfile.ZipInfo) -> bytes:
     return payload
 
 
-def validate_zip_archive(data: bytes) -> list[str]:
-    """Validate that a ZIP archive holds exactly one root dattobcdr-mcp.exe.
+def validate_zip_archive(data: bytes, binary_name: str = WINDOWS_BINARY_NAME) -> list[str]:
+    """Validate that a ZIP archive holds exactly one root product .exe.
 
-    The Windows release contract is exactly one member named
-    dattobcdr-mcp.exe at the archive root with nonempty readable bytes.
+    The Windows release contract is exactly one member named the product's
+    Windows binary name at the archive root with nonempty readable bytes.
     Windows archives carry no Unix executable bit, so external attributes
     are accepted in any Windows-style form; directories, symlinks, special
     entries, extra members, encryption, and unsupported compression methods
@@ -551,9 +729,9 @@ def validate_zip_archive(data: bytes) -> list[str]:
         )
         return problems
     member = members[0]
-    if member.name != WINDOWS_BINARY_NAME:
+    if member.name != binary_name:
         problems.append(
-            f"archive member must be named {WINDOWS_BINARY_NAME!r} at the root, "
+            f"archive member must be named {binary_name!r} at the root, "
             f"found {member.name!r}"
         )
     if member.kind != "file":
@@ -593,23 +771,29 @@ def validate_zip_archive(data: bytes) -> list[str]:
     return problems
 
 
-def validate_release_archive(name: str, data: bytes) -> list[str]:
-    """Validate one release archive against its known format contract.
+def validate_release_archive(
+    name: str, data: bytes, contract: ProductContract = DATTO_CONTRACT
+) -> list[str]:
+    """Validate one release archive against its product's format contract.
 
-    Dispatch is by the expected archive name, never by an attacker-supplied
-    suffix: the four Unix archives are gzip tars, the Windows archive is a
-    ZIP, and any other name is rejected outright.
+    Dispatch is by the expected archive name resolved through the producer
+    contract, never by an attacker-supplied suffix: Unix archives are gzip
+    tars, the Windows archive (when the contract has one) is a ZIP, and any
+    other name is rejected outright.
     """
-    if name == WINDOWS_ARCHIVE_NAME:
-        return validate_zip_archive(data)
-    if name in ARCHIVE_NAMES:
-        return validate_archive(data)
+    windows_name = contract.windows_archive_name
+    if windows_name is not None and name == windows_name:
+        return validate_zip_archive(data, binary_name=contract.windows_binary_name)
+    if name in contract.archive_names:
+        return validate_archive(data, binary_name=contract.binary_name)
     return [f"unknown release archive name {name!r}"]
 
 
-def archive_download_url(tag: str, archive_name: str) -> str:
+def archive_download_url(
+    tag: str, archive_name: str, contract: ProductContract = DATTO_CONTRACT
+) -> str:
     """Return the fixed release-download URL for one archive."""
-    return f"https://github.com/{ENROLLED_SOURCE}/releases/download/{tag}/{archive_name}"
+    return f"https://github.com/{contract.source}/releases/download/{tag}/{archive_name}"
 
 
 @dataclass(frozen=True)
@@ -619,6 +803,7 @@ class ReleaseBundle:
     tag: str
     version: str
     target_digests: Mapping[str, str]
+    contract: ProductContract = DATTO_CONTRACT
 
     def digest_for(self, target: str) -> str:
         """Return the verified digest for one target triple.
@@ -632,30 +817,44 @@ class ReleaseBundle:
         return digest
 
 
-def bundle_from_payloads(tag: str, payloads: Mapping[str, bytes]) -> ReleaseBundle:
+def bundle_from_payloads(
+    tag: str,
+    payloads: Mapping[str, bytes],
+    contract: ProductContract = DATTO_CONTRACT,
+) -> ReleaseBundle:
     """Build a release bundle from already-validated archive bytes.
 
     Args:
         tag: the release tag (canonical).
         payloads: asset name -> verified bytes, including the manifest.
+        contract: the producer contract the payloads were validated against.
 
     Returns:
-        A ReleaseBundle with digests computed from the actual bytes.
+        A ReleaseBundle with digests computed from the actual bytes and the
+        producing contract attached.
 
     Raises:
         TapContractError: when any expected archive is missing.
     """
     digests: dict[str, str] = {}
-    for target, archive_name in zip(TARGETS, ARCHIVE_NAMES, strict=True):
+    for target, archive_name in zip(
+        contract.build_targets, contract.archive_names, strict=True
+    ):
         payload = payloads.get(archive_name)
         if payload is None:
             raise TapContractError(f"archive {archive_name!r} is missing from payloads")
         digests[target] = sha256_hex(payload)
-    return ReleaseBundle(tag=tag, version=tag_version(tag), target_digests=digests)
+    return ReleaseBundle(
+        tag=tag, version=tag_version(tag), target_digests=digests, contract=contract
+    )
 
 
-def _target_block(target: str, condition: str, bundle: ReleaseBundle) -> str:
-    base = archive_download_url(bundle.tag, f"{FORMULA_NAME}-{target}.tar.gz")
+def _target_block(
+    target: str, condition: str, bundle: ReleaseBundle, contract: ProductContract
+) -> str:
+    base = archive_download_url(
+        bundle.tag, f"{contract.formula_name}-{target}.tar.gz", contract
+    )
     return (
         f"    {condition}\n"
         f'      url "{base}"\n'
@@ -669,44 +868,91 @@ def formula_source(bundle: ReleaseBundle) -> str:
 
     The rendering is deterministic: identical inputs always produce
     byte-identical formulas, which the updater uses to detect no-op
-    replays and same-version divergence.
+    replays and same-version divergence. The rendered platform blocks come
+    from the producing contract's formula targets: macOS targets render in
+    an `on_macos` block, Linux targets in an `on_linux` block, and a
+    contract with no targets for an OS renders no block for it.
     """
-    class_name = "".join(part.capitalize() for part in FORMULA_NAME.split("-"))
+    contract = bundle.contract
+    class_name = "".join(part.capitalize() for part in contract.formula_name.split("-"))
     lines = [
         "# frozen_string_literal: true",
         "",
-        f"# {FORMULA_NAME} formula maintained by the {TAP_REPOSITORY} tap.",
+        f"# {contract.formula_name} formula maintained by the {TAP_REPOSITORY} tap.",
         "# Generated by scripts/update_formula.py from the verified upstream",
         "# release; do not edit by hand, the next verified release overwrites it.",
         f"class {class_name} < Formula",
-        '  desc "Read-only MCP server for inspecting Datto BCDR appliances"',
-        f'  homepage "https://github.com/{ENROLLED_SOURCE}"',
+        f'  desc "{contract.description}"',
+        f'  homepage "https://github.com/{contract.source}"',
         f'  version "{bundle.version}"',
         '  license any_of: ["MIT", "Apache-2.0"]',
         "",
-        "  on_macos do",
-        _target_block("aarch64-apple-darwin", "on_arm do", bundle),
-        _target_block("x86_64-apple-darwin", "on_intel do", bundle),
-        "  end",
-        "",
-        "  on_linux do",
-        _target_block("aarch64-unknown-linux-gnu", "on_arm do", bundle),
-        _target_block("x86_64-unknown-linux-gnu", "on_intel do", bundle),
-        "  end",
-        "",
-        "  def install",
-        f'    bin.install "{BINARY_NAME}"',
-        "  end",
-        "",
-        "  test do",
-        f'    binary = bin/"{BINARY_NAME}"',
-        '    assert_match version.to_s, shell_output("#{binary} --version")',
-        '    system binary, "--help"',
-        "  end",
-        "end",
-        "",
     ]
+
+    def render_block(os_name: str, block_name: str) -> None:
+        targets = [
+            (target, condition)
+            for target, condition in _OS_TARGET_CONDITIONS[os_name]
+            if target in contract.formula_targets
+        ]
+        if not targets:
+            return
+        lines.append(f"  {block_name} do")
+        for target, condition in targets:
+            lines.append(_target_block(target, condition, bundle, contract))
+        lines.append("  end")
+        lines.append("")
+
+    render_block("macos", "on_macos")
+    render_block("linux", "on_linux")
+    if contract.depends_on:
+        for dependency in contract.depends_on:
+            lines.append(f'  depends_on "{dependency}"')
+        lines.append("")
+    if contract.patchelf_rpath_formula is not None:
+        rpath_formula = contract.patchelf_rpath_formula
+        lines.append('  depends_on "patchelf" => :build')
+        lines.append("")
+    lines.extend(
+        [
+            "  def install",
+            f'    bin.install "{contract.binary_name}"',
+        ]
+    )
+    if contract.patchelf_rpath_formula is not None:
+        lines.append(
+            "    # Prebuilt binary: make the declared runtime dependency resolve"
+        )
+        lines.append(
+            "    # from Homebrew's krb5 rather than only the system loader paths."
+        )
+        lines.append(
+            "    system Formula["
+            f'"{rpath_formula}"'
+            '].opt_bin/"patchelf", "--set-rpath",'
+        )
+        lines.append(
+            f'      HOMEBREW_PREFIX/"opt/{rpath_formula}/lib", bin/"{contract.binary_name}"'
+        )
+    lines.extend(["  end", "", "  test do", f'    binary = bin/"{contract.binary_name}"',
+                  '    assert_match version.to_s, shell_output("#{binary} --version")',
+                  '    system binary, "--help"',])
+    lines.extend(contract.test_block_extra)
+    lines.extend(["  end", "end", ""])
     return "\n".join(lines)
+
+
+# Condition lines for each target triple within its OS block.
+_OS_TARGET_CONDITIONS: Mapping[str, tuple[tuple[str, str], ...]] = {
+    "macos": (
+        ("aarch64-apple-darwin", "on_arm do"),
+        ("x86_64-apple-darwin", "on_intel do"),
+    ),
+    "linux": (
+        ("aarch64-unknown-linux-gnu", "on_arm do"),
+        ("x86_64-unknown-linux-gnu", "on_intel do"),
+    ),
+}
 
 
 def parse_formula_version(formula_text: str) -> str | None:

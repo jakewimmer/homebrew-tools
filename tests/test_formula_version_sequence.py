@@ -25,7 +25,8 @@ class FormulaVersionSequenceTests(unittest.TestCase):
         self.formula_path = self.repo / "Formula" / "dattobcdr-mcp.rb"
 
     def updater_argv(self, tag: str) -> list[str]:
-        return ["--trigger", "workflow_dispatch", "--tag", tag, "--repo-root", str(self.repo)]
+        return ["--trigger", "workflow_dispatch",
+            "--product", "dattobcdr-mcp", "--tag", tag, "--repo-root", str(self.repo)]
 
     def head(self) -> str:
         return fakes.git("rev-parse", "HEAD", cwd=self.repo).strip()

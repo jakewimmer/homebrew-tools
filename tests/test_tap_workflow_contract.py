@@ -65,21 +65,33 @@ class UpdateCaskContractTests(unittest.TestCase):
         self.assertIn("cron:", self.text)
 
     def test_update_job_checks_out_fresh_main(self):
-        update = self.text[self.text.index("  update:") : self.text.index("  verify:")]
+        update = self.text[self.text.index("  update:") : self.text.index("  verify-datto:")]
         self.assertIn("ref: main", update)
         self.assertNotIn("force", update.lower())
 
     def test_permissions_are_least_privilege(self):
         self.assertRegex(self.text, r"permissions:\s*\n\s*contents:\s*read")
         self.assertEqual(len(re.findall(r"(?m)^\s*contents: write$", self.text)), 1)
-        update_section = self.text[self.text.index("  update:") : self.text.index("  verify:")]
+        update_section = self.text[
+            self.text.index("  update:") : self.text.index("  verify-datto:")
+        ]
         self.assertIn("contents: write", update_section)
 
     def test_verify_job_checks_out_the_produced_commit(self):
-        verify = self.text[self.text.index("  verify:") :]
+        verify = self.text[self.text.index("  verify-datto:") :]
         self.assertIn("ref: ${{ needs.update.outputs.commit }}", verify)
+        # Datto verifies on all four rendered targets; winhost adds exactly
+        # one Linux x86_64 verification.
         for runner in ("ubuntu-24.04-arm", "ubuntu-24.04", "macos-15", "macos-15-intel"):
             self.assertIn(f"runs-on: {runner}", verify)
+        self.assertIn("verify_install.sh dattobcdr-mcp", self.text)
+        self.assertIn("verify_install.sh winhost-mcp", self.text)
+
+    def test_reconciliation_covers_both_products(self):
+        run = self.text[self.text.index("Verify release and update formula") :]
+        self.assertIn("for product in dattobcdr-mcp winhost-mcp", run)
+        # The dispatch path lets the payload choose the product instead.
+        self.assertIn('--trigger "$TRIGGER_EVENT"', run)
 
     def test_homebrew_setup_is_pinned(self):
         self.assertIn(
@@ -105,12 +117,15 @@ class VerifyScriptContractTests(unittest.TestCase):
         self.assertIn("HOMEBREW_NO_AUTO_UPDATE=1", self.text)
 
     def test_installs_from_the_enrolled_tap(self):
-        self.assertIn('brew install "jakewimmer/tools/dattobcdr-mcp"', self.text)
+        # The install target is the product parameter; unsupported products
+        # are refused before any install.
+        self.assertIn('brew install "jakewimmer/tools/${FORMULA_NAME}"', self.text)
+        self.assertIn('dattobcdr-mcp|winhost-mcp) ;;', self.text)
 
     def test_repins_tap_to_expected_commit_before_install(self):
         fetch = 'git -C "$tap_dir" fetch --force origin "$EXPECTED_COMMIT"'
         checkout = 'git -C "$tap_dir" checkout --force "$EXPECTED_COMMIT"'
-        install = 'brew install "jakewimmer/tools/dattobcdr-mcp"'
+        install = 'brew install "jakewimmer/tools/${FORMULA_NAME}"'
         self.assertIn(fetch, self.text)
         self.assertIn(checkout, self.text)
         self.assertLess(self.text.index(fetch), self.text.index(install))
@@ -134,6 +149,15 @@ class VerifyScriptContractTests(unittest.TestCase):
         self.assertIn("no formula exists yet", self.text)
         self.assertIn("exit 0", self.text)
 
+    def test_unsupported_product_is_refused_before_install(self):
+        self.assertIn("unsupported product", self.text)
+        # The refusal fires before the install command (match the full
+        # command, not the header comment's "Homebrew installs" substring).
+        self.assertLess(
+            self.text.index("unsupported product"),
+            self.text.index('brew install "jakewimmer/tools/'),
+        )
+
 
 class UpdaterScriptContractTests(unittest.TestCase):
     def setUp(self):
@@ -144,8 +168,9 @@ class UpdaterScriptContractTests(unittest.TestCase):
         self.assertNotIn("--force", self.text)
 
     def test_commit_is_allowlisted_to_the_formula(self):
-        self.assertIn('changed - {FORMULA_PATH}', self.text)
-        self.assertIn('"add", "--", FORMULA_PATH', self.text)
+        # The allowlist is the producing contract's single formula path.
+        self.assertIn("changed - {contract.formula_path}", self.text)
+        self.assertIn('"add", "--", contract.formula_path', self.text)
 
     def test_atomic_replace_is_used(self):
         self.assertIn("os.replace(tmp, path)", self.text)
