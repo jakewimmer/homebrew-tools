@@ -112,9 +112,12 @@ def resolve_trigger(args: argparse.Namespace) -> tuple[ProductContract, str | No
         contract = contract_for_source(payload["repository"])
         return contract, str(payload["tag"])
     if not args.product:
+        from tap_core import PRODUCT_CONTRACTS
+
         raise UpdaterError(
             "--product is required for workflow_dispatch and schedule runs; "
-            "enrolled products: dattobcdr-mcp, winhost-mcp"
+            "enrolled products: "
+            + ", ".join(sorted(c.formula_name for c in PRODUCT_CONTRACTS.values()))
         )
     contract = contract_by_formula_name(args.product)
     return contract, args.tag
@@ -314,8 +317,8 @@ def main() -> int:
     parser.add_argument(
         "--product",
         help=(
-            "formula name of the product to reconcile "
-            "(dattobcdr-mcp or winhost-mcp); required for workflow_dispatch "
+            "formula name of the product to reconcile (an enrolled producer; "
+            "see tap_core.PRODUCT_CONTRACTS); required for workflow_dispatch "
             "and schedule, ignored for repository_dispatch where the payload "
             "decides"
         ),

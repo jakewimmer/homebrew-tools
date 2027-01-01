@@ -196,9 +196,53 @@ WINHOST_CONTRACT = ProductContract(
     ),
 )
 
+FRESHSERVICE_CONTRACT = ProductContract(
+    source="jakewimmer/freshservice-mcp",
+    event_type="homebrew-tools-release",
+    formula_name="freshservice-mcp",
+    formula_path="Formula/freshservice-mcp.rb",
+    binary_name="freshservice-mcp",
+    manifest_name=MANIFEST_NAME,
+    build_targets=(
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+    ),
+    formula_targets=(
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+    ),
+    windows_target="x86_64-pc-windows-msvc",
+    windows_binary_name="freshservice-mcp.exe",
+    windows_introduced_version=(0, 1, 0),
+    first_released_version=(0, 1, 0),
+    description=(
+        "Freshservice v2 MCP server over stdio with bounded, sanitized "
+        "tenant operations"
+    ),
+    test_block_extra=(
+        "    # MCP smoke over stdio: initialize with synthetic startup values",
+        "    # and require a server identity response. Canonical tenants skip",
+        "    # discovery, so no network contact happens.",
+        "    require \"open3\"",
+        "    require \"json\"",
+        "    ENV[\"FRESHSERVICE_DOMAIN\"] = \"acme.freshservice.com\"",
+        "    ENV[\"FRESHSERVICE_API_KEY\"] = \"synthetic-key\"",
+        "    init = JSON.generate({jsonrpc: \"2.0\", id: 0, method: \"initialize\",",
+        "      params: {protocolVersion: \"2025-06-18\", capabilities: {},",
+        "      clientInfo: {name: \"brew-test\", version: \"0\"}}})",
+        "    stdout, stderr, status = Open3.capture3(binary, stdin_data: init + \"\\n\",",
+        "      binmode: true)",
+        "    refute_includes stderr, \"error\" unless stderr.empty?",
+        "    assert status.success?, \"server exited #{status.exitstatus}\"",
+        "    response = JSON.parse(stdout.lines.first)",
+        "    assert_equal \"freshservice-mcp\", response.dig(\"result\", \"serverInfo\", \"name\")",
+    ),
+)
+
 PRODUCT_CONTRACTS: Mapping[str, ProductContract] = {
     DATTO_CONTRACT.source: DATTO_CONTRACT,
     WINHOST_CONTRACT.source: WINHOST_CONTRACT,
+    FRESHSERVICE_CONTRACT.source: FRESHSERVICE_CONTRACT,
 }
 
 

@@ -14,9 +14,9 @@ EXPECTED_COMMIT="${EXPECTED_COMMIT:?EXPECTED_COMMIT is required}"
 FORMULA_NAME="${1:-dattobcdr-mcp}"
 
 case "$FORMULA_NAME" in
-  dattobcdr-mcp|winhost-mcp) ;;
+  dattobcdr-mcp|winhost-mcp|freshservice-mcp) ;;
   *)
-    echo "unsupported product $FORMULA_NAME; enrolled products are dattobcdr-mcp and winhost-mcp" >&2
+    echo "unsupported product $FORMULA_NAME; enrolled products are dattobcdr-mcp, winhost-mcp, and freshservice-mcp" >&2
     exit 1
     ;;
 esac
@@ -68,15 +68,26 @@ formula_version="$(sed -n 's/^  version "\(.*\)"$/\1/p' "$tap_dir/Formula/${FORM
 
 # Credential hygiene: never let product credentials flow into verification.
 # (winhost-mcp needs no credentials to start; tools fail on missing tickets
-# at call time, which is not part of this smoke.)
-installed_version="$(env -u DATTO_BCDR_API_USERNAME -u DATTO_BCDR_API_PASSWORD \
-  "$binary_path" --version | awk '{print $2}')"
+# at call time, which is not part of this smoke. freshservice-mcp starts
+# without credentials for --version/--help; startup validation itself is the
+# formula test's job.)
+case "$FORMULA_NAME" in
+  freshservice-mcp)
+    installed_version="$(env -u FRESHSERVICE_DOMAIN -u FRESHSERVICE_API_KEY \
+      "$binary_path" --version | awk '{print $2}')"
+    ;;
+  *)
+    installed_version="$(env -u DATTO_BCDR_API_USERNAME -u DATTO_BCDR_API_PASSWORD \
+      "$binary_path" --version | awk '{print $2}')"
+    ;;
+esac
 
 if [[ "$installed_version" != "$formula_version" ]]; then
   echo "Installed binary version $installed_version does not match formula version $formula_version" >&2
   exit 1
 fi
 
-env -u DATTO_BCDR_API_USERNAME -u DATTO_BCDR_API_PASSWORD "$binary_path" --help > /dev/null
+env -u DATTO_BCDR_API_USERNAME -u DATTO_BCDR_API_PASSWORD \
+  -u FRESHSERVICE_DOMAIN -u FRESHSERVICE_API_KEY "$binary_path" --help > /dev/null
 
 echo "Verified installed ${FORMULA_NAME} $installed_version from tap commit $installed_head on $(uname -m)"
