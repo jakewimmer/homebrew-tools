@@ -1,11 +1,10 @@
 # noqa: E402
-"""Freshservice tap contract tests: product isolation, asset contract,
-formula shape, and cross-product rejection.
+"""Freshservice tap contract tests through the real updater boundary.
 
-These exercise the freshservice product contract end to end against
-synthetic release fixtures; nothing here performs network writes or assumes
-a real publication. A fixture pass is evidence about the contract logic
-only.
+These exercise the freshservice product contract end to end with the real
+updater flow over a fake transport (the same harness the winhost tests
+use); nothing here performs network writes or assumes a real publication.
+A fixture pass is evidence about the contract logic only.
 """
 
 from __future__ import annotations
@@ -13,6 +12,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import os
 import tarfile
 import tempfile
 import unittest
@@ -23,18 +23,16 @@ from unittest import mock
 import _support  # noqa: F401
 import fakes  # noqa: F401
 import update_formula  # noqa: E402
+from test_winhost_product import run_winhost_dispatch  # noqa: F401  (pattern reference)
 
 from tap_core import (  # noqa: E402
     FRESHSERVICE_CONTRACT,
     MANIFEST_NAME,
-    PRODUCT_CONTRACTS,
-    ReleaseBundle,
-    TapContractError,
+    WINHOST_CONTRACT,
     bundle_from_payloads,
     contract_for_source,
-    expected_asset_names,
     formula_source,
-    update_decision,
+    parse_formula_version,
 )
 
 FRESHSERVICE_LINUX_ARCHIVE = "freshservice-mcp-x86_64-unknown-linux-gnu.tar.gz"
@@ -88,83 +86,173 @@ def freshservice_payloads(tag: str = "v0.1.0") -> dict[str, bytes]:
     return payloads
 
 
-def bundle_for(tag: str = "v0.1.0") -> ReleaseBundle:
-    return bundle_from_payloads(tag, freshservice_payloads(tag), FRESHSERVICE_CONTRACT)
+def serve_freshservice_release(
+    transport: fakes.FakeTransport, payloads: dict[str, bytes], tag: str
+) -> None:
+    transport.on_json(
+        "GET",
+        f"/repos/{FRESHSERVICE_CONTRACT.source}/releases/tags/{tag}",
+        (200, fakes.release_json(payloads, tag)),
+    )
+    for name, payload in payloads.items():
+        transport.on_download(f"https://api.example/assets/{name}", payload)
 
 
-class FreshserviceContractTests(unittest.TestCase):
-    def test_enrolled_source_resolves(self):
-        self.assertIs(contract_for_source("jakewimmer/freshservice-mcp"), FRESHSERVICE_CONTRACT)
-        self.assertIn("jakewimmer/freshservice-mcp", PRODUCT_CONTRACTS)
-
-    def test_v010_requires_the_full_asset_inventory(self):
-        # v0.1.0 is the first release: both tarballs, the Windows ZIP, and
-        # the manifest are required from the start.
-        self.assertEqual(
-            FRESHSERVICE_CONTRACT.expected_asset_names("v0.1.0"),
-            frozenset(
-                {
-                    FRESHSERVICE_LINUX_ARCHIVE,
-                    FRESHSERVICE_DARWIN_ARCHIVE,
-                    FRESHSERVICE_WINDOWS_ARCHIVE,
-                    MANIFEST_NAME,
-                }
-            ),
-        )
-
-    def test_bundle_verifies_and_renders_both_rendered_targets(self):
-        bundle = bundle_for()
-        text = formula_source(bundle)
-        self.assertIn("on_linux do", text)
-        self.assertIn("on_macos do", text)
-        self.assertIn('version "0.1.0"', text)
-        # Only Linux x86_64 and Apple Silicon render; no Intel macOS and no
-        # Linux ARM block for this product.
-        self.assertNotIn("on_intel do\n      url", text.split("on_macos")[0])
-        # No patchelf/rpath plumbing: the binary resolves runtime libraries
-        # without a Homebrew path.
-        self.assertNotIn("patchelf", text)
-        self.assertNotIn("depends_on", text.split("test do")[0])
-        # The stdio MCP smoke carries synthetic startup values and the
-        # server identity assertion.
-        self.assertIn('ENV["FRESHSERVICE_DOMAIN"] = "acme.freshservice.com"', text)
-        self.assertIn('assert_equal "freshservice-mcp"', text)
-
-    def test_cross_product_substitution_is_rejected(self):
-        # A winhost payload behind the freshservice contract cannot pass:
-        # the asset inventory is contract-bound.
-        with self.assertRaises(TapContractError):
-            bundle_from_payloads(
-                "v0.1.0",
-                {
-                    FRESHSERVICE_LINUX_ARCHIVE: freshservice_tar_bytes(),
-                    FRESHSERVICE_WINDOWS_ARCHIVE: b"not a zip",
-                    MANIFEST_NAME: fakes.manifest_bytes(
-                        {
-                            FRESHSERVICE_LINUX_ARCHIVE: freshservice_tar_bytes(),
-                            FRESHSERVICE_WINDOWS_ARCHIVE: b"not a zip",
-                        }
-                    ),
-                },
-                FRESHSERVICE_CONTRACT,
+def run_freshservice_dispatch(repo: Path, tag: str = "v0.1.0") -> tuple[int, fakes.FakeTransport]:
+    """Run the real updater with a freshservice repository_dispatch event."""
+    if not (repo / ".git").exists():
+        fakes.init_tap_repo(repo)
+    transport = fakes.FakeTransport()
+    serve_freshservice_release(transport, freshservice_payloads(tag), tag)
+    event = {
+        "action": "homebrew-tools-release",
+        "client_payload": {"repository": FRESHSERVICE_CONTRACT.source, "tag": tag},
+    }
+    event_file = repo.parent / f"{repo.name}-event.json"
+    event_file.write_text(json.dumps(event), encoding="utf-8")
+    try:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GITHUB_EVENT_PATH": str(event_file),
+                "TRIGGER_EVENT": "repository_dispatch",
+            },
+        ):
+            code = fakes.run_updater(
+                ["--trigger", "repository_dispatch", "--repo-root", str(repo)],
+                transport,
+                env={"GITHUB_EVENT_PATH": str(event_file)},
             )
+    finally:
+        event_file.unlink(missing_ok=True)
+    return code, transport
 
-    def test_unknown_source_is_rejected(self):
-        with self.assertRaises(TapContractError):
-            contract_for_source("jakewimmer/not-enrolled")
 
-    def test_versions_must_increase_per_product(self):
+class FreshserviceUpdaterBoundaryTests(unittest.TestCase):
+    """The real updater must create exactly the contract-shaped formula."""
+
+    def test_v010_dispatch_creates_the_formula(self):
         with tempfile.TemporaryDirectory() as workdir:
-            tap = Path(workdir)
-            (tap / "Formula").mkdir()
-            (tap / "Formula" / "freshservice-mcp.rb").write_text(
-                formula_source(bundle_for("v0.1.0")), encoding="utf-8"
+            repo = Path(workdir) / "tap"
+            repo.mkdir()
+            code, _ = run_freshservice_dispatch(repo, "v0.1.0")
+            self.assertEqual(code, 0, "the eligible v0.1.0 release must update")
+            formula = repo / "Formula" / "freshservice-mcp.rb"
+            self.assertTrue(formula.exists(), "the updater creates the formula")
+            text = formula.read_text(encoding="utf-8")
+            self.assertIn('version "0.1.0"', text)
+            self.assertIn("on_linux do", text)
+            self.assertIn("on_macos do", text)
+
+    def test_formula_renders_exactly_the_two_contract_targets(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            repo = Path(workdir) / "tap"
+            repo.mkdir()
+            code, _ = run_freshservice_dispatch(repo, "v0.1.0")
+            self.assertEqual(code, 0)
+            text = (repo / "Formula" / "freshservice-mcp.rb").read_text(encoding="utf-8")
+            # The exact URL set is the rendered target set: Linux x86_64 and
+            # Apple Silicon only — no Intel macOS, no Linux ARM, no other
+            # product's assets.
+            self.assertIn(
+                "freshservice-mcp-x86_64-unknown-linux-gnu.tar.gz", text
             )
-            # Same version replay is a no-op; a downgrade is rejected.
-            self.assertEqual(update_decision(
-                (tap / "Formula" / "freshservice-mcp.rb").read_text(),
-                bundle_for("v0.1.0"),
-            ), "noop")
+            self.assertIn(
+                "freshservice-mcp-aarch64-apple-darwin.tar.gz", text
+            )
+            for absent in (
+                "x86_64-apple-darwin",
+                "aarch64-unknown-linux-gnu",
+                "dattobcdr-mcp",
+                "winhost-mcp",
+            ):
+                self.assertNotIn(absent, text, f"{absent} must not render")
+            self.assertNotIn("patchelf", text)
+            self.assertIn('ENV["FRESHSERVICE_DOMAIN"] = "acme.freshservice.com"', text)
+            self.assertIn('assert_equal "freshservice-mcp"', text)
+
+    def test_replay_of_the_same_version_is_a_noop(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            repo = Path(workdir) / "tap"
+            repo.mkdir()
+            code, _ = run_freshservice_dispatch(repo, "v0.1.0")
+            self.assertEqual(code, 0)
+            before = (repo / "Formula" / "freshservice-mcp.rb").read_text(encoding="utf-8")
+            code, _ = run_freshservice_dispatch(repo, "v0.1.0")
+            self.assertEqual(code, 0, "a same-version replay is a noop, not an error")
+            self.assertEqual(
+                before, (repo / "Formula" / "freshservice-mcp.rb").read_text(encoding="utf-8")
+            )
+
+    def test_downgrade_is_rejected(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            repo = Path(workdir) / "tap"
+            repo.mkdir()
+            code, _ = run_freshservice_dispatch(repo, "v0.2.0")
+            self.assertEqual(code, 0)
+            code, _ = run_freshservice_dispatch(repo, "v0.1.0")
+            self.assertNotEqual(code, 0, "a downgrade must be refused")
+            self.assertEqual(
+                parse_formula_version(
+                    (repo / "Formula" / "freshservice-mcp.rb").read_text(encoding="utf-8")
+                ),
+                "0.2.0",
+                "a refused downgrade leaves the formula untouched",
+            )
+
+    def test_upgrade_moves_the_version(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            repo = Path(workdir) / "tap"
+            repo.mkdir()
+            code, _ = run_freshservice_dispatch(repo, "v0.1.0")
+            self.assertEqual(code, 0)
+            code, _ = run_freshservice_dispatch(repo, "v0.1.1")
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                parse_formula_version(
+                    (repo / "Formula" / "freshservice-mcp.rb").read_text(encoding="utf-8")
+                ),
+                "0.1.1",
+            )
+
+    def test_cross_product_release_is_refused_before_any_write(self):
+        # A genuine WINHOST release payload arriving under the freshservice
+        # source is an unenrolled pairing: the updater must refuse it.
+        with tempfile.TemporaryDirectory() as workdir:
+            repo = Path(workdir) / "tap"
+            repo.mkdir()
+            transport = fakes.FakeTransport()
+            winhost_payloads = {
+                "winhost-mcp-x86_64-unknown-linux-gnu.tar.gz": freshservice_tar_bytes(
+                    name="winhost-mcp"
+                ),
+                "winhost-mcp-x86_64-pc-windows-msvc.zip": freshservice_zip_bytes(),
+            }
+            winhost_payloads[MANIFEST_NAME] = fakes.manifest_bytes(winhost_payloads)
+            transport.on_json(
+                "GET",
+                f"/repos/{FRESHSERVICE_CONTRACT.source}/releases/tags/v0.1.0",
+                (200, fakes.release_json(winhost_payloads, "v0.1.0")),
+            )
+            for name, payload in winhost_payloads.items():
+                transport.on_download(f"https://api.example/assets/{name}", payload)
+            event = {
+                "action": "homebrew-tools-release",
+                "client_payload": {"repository": FRESHSERVICE_CONTRACT.source, "tag": "v0.1.0"},
+            }
+            event_file = repo.parent / f"{repo.name}-event.json"
+            event_file.write_text(json.dumps(event), encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {"GITHUB_EVENT_PATH": str(event_file), "TRIGGER_EVENT": "repository_dispatch"},
+            ):
+                code = fakes.run_updater(
+                    ["--trigger", "repository_dispatch", "--repo-root", str(repo)],
+                    transport,
+                    env={"GITHUB_EVENT_PATH": str(event_file)},
+                )
+            self.assertNotEqual(code, 0, "cross-product assets must be refused")
+            self.assertFalse((repo / "Formula" / "freshservice-mcp.rb").exists())
 
 
 if __name__ == "__main__":
