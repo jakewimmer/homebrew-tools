@@ -222,23 +222,18 @@ class FreshserviceUpdaterBoundaryTests(unittest.TestCase):
             repo = Path(workdir) / "tap"
             repo.mkdir()
             transport = fakes.FakeTransport()
-            winhost_payloads = {
-                "winhost-mcp-x86_64-unknown-linux-gnu.tar.gz": freshservice_tar_bytes(
-                    name="winhost-mcp"
-                ),
-                "winhost-mcp-x86_64-pc-windows-msvc.zip": freshservice_zip_bytes(),
-            }
-            winhost_payloads[MANIFEST_NAME] = fakes.manifest_bytes(winhost_payloads)
+            from test_winhost_product import winhost_payloads as real_winhost_payloads
+            winhost_assets = real_winhost_payloads("v0.1.1")
             transport.on_json(
                 "GET",
-                f"/repos/{FRESHSERVICE_CONTRACT.source}/releases/tags/v0.1.0",
-                (200, fakes.release_json(winhost_payloads, "v0.1.0")),
+                f"/repos/{FRESHSERVICE_CONTRACT.source}/releases/tags/v0.1.1",
+                (200, fakes.release_json(winhost_assets, "v0.1.1")),
             )
-            for name, payload in winhost_payloads.items():
+            for name, payload in winhost_assets.items():
                 transport.on_download(f"https://api.example/assets/{name}", payload)
             event = {
                 "action": "homebrew-tools-release",
-                "client_payload": {"repository": FRESHSERVICE_CONTRACT.source, "tag": "v0.1.0"},
+                "client_payload": {"repository": FRESHSERVICE_CONTRACT.source, "tag": "v0.1.1"},
             }
             event_file = repo.parent / f"{repo.name}-event.json"
             event_file.write_text(json.dumps(event), encoding="utf-8")
@@ -252,6 +247,53 @@ class FreshserviceUpdaterBoundaryTests(unittest.TestCase):
                     env={"GITHUB_EVENT_PATH": str(event_file)},
                 )
             self.assertNotEqual(code, 0, "cross-product assets must be refused")
+            self.assertFalse((repo / "Formula" / "freshservice-mcp.rb").exists())
+
+    def test_v010_requires_the_full_asset_inventory(self):
+        # v0.1.0 is the first release: both tarballs, the Windows ZIP, and
+        # the manifest are required from the start.
+        self.assertEqual(
+            FRESHSERVICE_CONTRACT.expected_asset_names("v0.1.0"),
+            frozenset(
+                {
+                    FRESHSERVICE_LINUX_ARCHIVE,
+                    FRESHSERVICE_DARWIN_ARCHIVE,
+                    FRESHSERVICE_WINDOWS_ARCHIVE,
+                    MANIFEST_NAME,
+                }
+            ),
+        )
+
+    def _run_refused_release(self, repo: Path, payloads: dict[str, bytes], tag: str) -> int:
+        transport = fakes.FakeTransport()
+        serve_freshservice_release(transport, payloads, tag)
+        event_file = repo.parent / f"{repo.name}-event.json"
+        event_file.write_text(json.dumps({
+            "action": "homebrew-tools-release",
+            "client_payload": {"repository": FRESHSERVICE_CONTRACT.source, "tag": tag},
+        }), encoding="utf-8")
+        return fakes.run_updater(
+            ["--trigger", "repository_dispatch", "--repo-root", str(repo)],
+            transport,
+            env={"GITHUB_EVENT_PATH": str(event_file), "TRIGGER_EVENT": "repository_dispatch"},
+        )
+
+    def test_missing_windows_zip_is_refused_by_the_updater(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            repo = Path(workdir) / "tap"
+            payloads = freshservice_payloads()
+            del payloads[FRESHSERVICE_WINDOWS_ARCHIVE]
+            code = self._run_refused_release(repo, payloads, "v0.1.0")
+            self.assertNotEqual(code, 0, "a missing Windows ZIP must be refused at v0.1.0")
+            self.assertFalse((repo / "Formula" / "freshservice-mcp.rb").exists())
+
+    def test_missing_manifest_is_refused_by_the_updater(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            repo = Path(workdir) / "tap"
+            payloads = freshservice_payloads()
+            del payloads[MANIFEST_NAME]
+            code = self._run_refused_release(repo, payloads, "v0.1.0")
+            self.assertNotEqual(code, 0, "a missing SHA256SUMS must be refused")
             self.assertFalse((repo / "Formula" / "freshservice-mcp.rb").exists())
 
 
