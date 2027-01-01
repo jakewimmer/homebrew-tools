@@ -362,6 +362,7 @@ class WinhostPlatformRejectionTests(unittest.TestCase):
         self.assertIn("verify-winhost", workflow)
         winhost_section = workflow.split("verify-winhost:", 1)[1]
         winhost_section = winhost_section.split("\n  verify-datto:", 1)[0]
+        winhost_section = winhost_section.split("\n  verify-freshservice:", 1)[0]
         self.assertIn("x86_64-unknown-linux-gnu", winhost_section)
         self.assertNotIn("macos-15", winhost_section)
         # The Datto contract keeps rendering all four targets.

@@ -120,7 +120,7 @@ class VerifyScriptContractTests(unittest.TestCase):
         # The install target is the product parameter; unsupported products
         # are refused before any install.
         self.assertIn('brew install "jakewimmer/tools/${FORMULA_NAME}"', self.text)
-        self.assertIn('dattobcdr-mcp|winhost-mcp) ;;', self.text)
+        self.assertIn('dattobcdr-mcp|winhost-mcp|freshservice-mcp) ;;', self.text)
 
     def test_repins_tap_to_expected_commit_before_install(self):
         fetch = 'git -C "$tap_dir" fetch --force origin "$EXPECTED_COMMIT"'
